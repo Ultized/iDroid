@@ -75,6 +75,10 @@ func TestWriteIdentityDevices(t *testing.T) {
 			"hostname=Apple-Watch",
 			"panel_width=410", "panel_height=502", "panel_ppi=338",
 		}},
+		{"Mac17,13", "K114sAP", "K114s", []string{
+			"hostname=Mac",
+			"panel_width=3024", "panel_height=1986", "panel_ppi=254",
+		}},
 		{"MacBookAir10,1", "MacBookAir10,1", "MacBookAir10,1", []string{
 			"hostname=Mac",
 			"panel_width=2560", "panel_height=1600", "panel_ppi=227",

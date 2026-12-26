@@ -12,7 +12,7 @@ import java.nio.file.Files;
 /**
  * Each device has its own firmware. tools/fwprep/install.go lists the downloadable ones.
  * The iPhone uses files/ itself. Apple Watch, iPad, Mac, Apple TV and HomeView use
- * files/watch/, files/pad/, files/mac/, files/tv/ and files/homeview/. The welcome screen or
+ * files/watch/, files/pad/, files/mac-26C62/, files/tv/ and files/homeview/. The welcome screen or
  * Settings selects one device at a time and records its model in files/device, absent for the
  * phone.
  */
@@ -59,19 +59,19 @@ enum Device {
             new long[] {40094L, 8965061L, 2415919104L, 8053063680L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1488f / 2266f, 1488),
-    /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS and App cryptexes. */
-    MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.2.1", "26B131", "mac",
-            "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
-                    + "UniversalMac_27.2.1_26B131_Restore.ipsw",
-            25595954706L,
+    /** MacBook Pro (14-inch PROLED XDR, M5 Pro, K114sAP). Universal macOS 27.3 (26C62) IPSW with OS and App cryptexes. */
+    MAC("Mac17,13", "MacBook Pro (14-inch PROLED XDR, M5 Pro)", "Mac", "macOS", "27.3", "26C62", "mac-26C62",
+            "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/"
+                    + "UniversalMac_27.3_26C62_Restore.ipsw",
+            25967679363L,
             new String[] {
-                    "Firmware/all_flash/DeviceTree.j313ap.im4p",
-                    "141-12233-179.dmg",
-                    "141-12293-176.dmg.aea",
-                    "141-12228-174.dmg.aea"
+                    "Firmware/all_flash/DeviceTree.k114sap.im4p",
+                    "141-78526-089.dmg",
+                    "141-78703-088.dmg.aea",
+                    "141-78788-086.dmg.aea"
             },
-            // The tree inflates to 43208 bytes and the App cryptex (141-12233-179.dmg) to 54525952 bytes.
-            new long[] {43125L, 32865328L, 2415919104L, 11274289152L},
+            // The tree inflates to 105411 bytes and the App cryptex (141-78526-089.dmg) to 54525952 bytes.
+            new long[] {103925L, 33559161L, 2483027968L, 11274289152L},
             new long[] {18_000_000_000L, 6_440_000_000L, 10_000_000L, 10_000_000L, 300_000_000L},
             65_000_000_000L, 16f / 9f, 1920),
     /**
@@ -433,6 +433,8 @@ enum Device {
         Device d = PHONE;
         try {
             String name = new String(Files.readAllBytes(choice(c).toPath()), StandardCharsets.UTF_8).trim();
+            // Keep the Mac selection on update, leaving the former files/mac root untouched.
+            if ("MacBookAir10,1".equals(name)) name = MAC.model;
             for (Device x : values()) if (x.model.equals(name)) d = x;
         } catch (IOException e) {
             // no choice made: the phone

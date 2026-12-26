@@ -615,6 +615,25 @@ func TestApplyCodePatches(t *testing.T) {
 
 // The list is an iPad's too, and fails on code it was not made for, so a patch known for the
 // iPhone's cache alone is left out of every other, and where the cache cannot be told.
+func TestMacProCacheSelection(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	dir := t.TempDir()
+	id, err := hex.DecodeString("e5c038ad820a3cd0b4ac962803b1edb0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := make([]byte, 0x100)
+	copy(header[0x58:], id)
+	if err := os.WriteFile(filepath.Join(dir, "dyld_shared_cache_arm64e"), header, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	selectCodePatches(dir)
+	if len(activePatches) != 1 || activePatches[0].addr != 0x181EABF74 || activePatches[0].sum == "" {
+		t.Fatalf("unexpected 26C62 patches: %v", activePatches)
+	}
+}
+
 func TestPhonePatchesAreTheIPhonesAlone(t *testing.T) {
 	old, active := codePatches, activePatches
 	defer func() { codePatches, activePatches = old, active }()

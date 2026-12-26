@@ -80,13 +80,13 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 	if v, ok := dt.prop("model"); ok && cstr(v) != "" {
 		modelStr = cstr(v)
 	}
-	compatBytes := []byte("J313AP\x00MacBookAir10,1\x00AppleARM\x00")
+	compatBytes := []byte("K114sAP\x00Mac17,13\x00AppleARM\x00")
 	if v, ok := dt.prop("compatible"); ok && len(v) > 0 {
 		compatBytes = v
 	}
 	platName := cstr(compatBytes)
 	if platName == "" {
-		platName = "J313AP"
+		platName = "K114sAP"
 	}
 
 	macFills := map[string][]byte{
@@ -103,6 +103,14 @@ func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 		"mac-address-bluetooth0":  {0x02, 0xda, 0x7c, 0x00, 0x00, 0x02},
 		"mac-address-ethernet0":   {0x02, 0xda, 0x7c, 0x00, 0x00, 0x03},
 		"local-mac-address":       {0x02, 0xda, 0x7c, 0x00, 0x00, 0x01},
+	}
+	// K114sAP board and chip identifiers from the 26C62 restore manifest.
+	if modelStr == macDevice {
+		macFills["chip-id"] = u32(0x6050)
+		macFills["board-id"] = u32(0x14)
+		// Do not inject the Air's SKU or regulatory number on a Pro.
+		delete(macFills, "model-number")
+		delete(macFills, "regulatory-model-number")
 	}
 	if devID != nil {
 		macFills = applyIdentityFills(macFills, devID)
@@ -2719,11 +2727,11 @@ func prepareMacOSData(root string) error {
 	// user password, login settings, and Dock customizations), plus repeatable system flags.
 	prefsDir := filepath.Join(root, "Users/darwin/Library/Preferences")
 	lw := map[string]any{
-		"SystemVersionStampAsNumber": 453116160,
-		"BuildVersionStampAsNumber":  54595680,
-		"SystemVersionStampAsString": "27.2.1",
-		"BuildVersionStampAsString":  "26B131",
-		"MiniBuddyLaunchedForBuild":  "26B131",
+		"SystemVersionStampAsNumber": 0x1b030000,
+		"BuildVersionStampAsNumber":  0x034187c0,
+		"SystemVersionStampAsString": "27.3",
+		"BuildVersionStampAsString":  "26C62",
+		"MiniBuddyLaunchedForBuild":  "26C62",
 	}
 	if err := writePlistIfMissing(filepath.Join(prefsDir, "loginwindow.plist"), lw); err != nil {
 		return err
@@ -2741,8 +2749,8 @@ func prepareMacOSData(root string) error {
 		"DidSeeScreenTime":            true,
 		"DidSeeSiriSetup":             true,
 		"DidSeeTouchIDSetup":          true,
-		"LastSeenBuddyBuildVersion":   "26B131",
-		"LastSeenCloudProductVersion": "27.2.1",
+		"LastSeenBuddyBuildVersion":   "26C62",
+		"LastSeenCloudProductVersion": "27.3",
 		"RunNonInteractive":           true,
 	}
 	if err := writePlistIfMissing(filepath.Join(prefsDir, "com.apple.SetupAssistant.plist"), sa); err != nil {

@@ -943,6 +943,11 @@ var macCodePatches = []codePatch{
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
+	// Mac17,13 (26C62): the same libmalloc reservation fallback as 26B131,
+	// at this build's strict flag load. No iOS or old CoreUI patches apply.
+	"e5c038ad820a3cd0b4ac962803b1edb0": {
+		{addr: 0x181EABF74, sum: "5c4a9144b7ee287ace9384111569b99e97f5eabe5325dab102668fc5f5020ede", words: []uint32{0x52800008}},
+	},
 	// Apple TV and HomeView use the GPU. Only generic cache preparation applies.
 	"547d8c2fd4093c43925b559e06c4c148": nil, // HomeAccessory17,1 24V669
 	"ea61f97a47773ae1b13f1679d66c1aba": nil, // AppleTV14,1 24K312
@@ -1748,7 +1753,8 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 // mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols;
 // mac-6: opacity of vibrant text.
 // mac-7: back off BluetoothAudio HFP discovery.
-const macCachePatchVersion = "mac-7\n"
+// mac-8: libmalloc reservation fallback for macOS 27.3.
+const macCachePatchVersion = "mac-8\n"
 
 // The index still points at the old, empty symbols after upgrading CoreUI.
 // Drop only the generated indexes before login. IconServices reuses the shared
@@ -1941,7 +1947,7 @@ func refreshMacCachePatches(root string) error {
 	}
 	// mac-4 already has the data repairs. The code-only upgrades after it need not
 	// rewrite preferences or rebuild the launchd directories a second time.
-	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" && string(previous) != "mac-6\n" {
+	if string(previous) != "mac-4\n" && string(previous) != "mac-5\n" && string(previous) != "mac-6\n" && string(previous) != "mac-7\n" {
 		if err := repairMacOSData(root); err != nil {
 			return err
 		}

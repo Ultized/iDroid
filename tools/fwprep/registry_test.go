@@ -1639,6 +1639,7 @@ func TestFillZeroDeviceTreeProperties(t *testing.T) {
 		{"iPhone14,7", false, "20\n", registryVersion, u32(0x8110), u32(0x0E), true},
 		{"iPad14,1", false, "pad-11\n", padRegistryVersion, u32(0x8110), u32(0x04), true},
 		{"Watch7,1", false, "3.6\n", watchRegistryVersion, u32(0x8310), u32(0x08), false},
+		{"Mac17,13", true, "mac-10\n", macRegistryVersion, u32(0x6050), u32(0x14), true},
 		{"MacBookAir10,1", true, "mac-10\n", macRegistryVersion, u32(0x8103), u32(0x22), true},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
