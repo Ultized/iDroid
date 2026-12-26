@@ -81,30 +81,25 @@ final class Ui {
         return Color.argb(a, r, g, b);
     }
 
-    /**
-     * Keeps a page's single column to a comfortable width on a large screen: a list stretched
-     * over a tablet reads worse than one with margins. Below that width nothing changes.
-     */
-    void column(LinearLayout body) {
-        if (a.getResources().getConfiguration().screenWidthDp <= 600) return;
-        int width = dp(600);
-        ViewGroup.LayoutParams existing = body.getLayoutParams();
-        if (existing instanceof FrameLayout.LayoutParams) {
-            FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) existing;
-            p.width = width;
-            p.gravity = Gravity.CENTER_HORIZONTAL;
-            body.setLayoutParams(p);
-        } else if (existing instanceof LinearLayout.LayoutParams) {
-            LinearLayout.LayoutParams p = (LinearLayout.LayoutParams) existing;
-            p.width = width;
-            p.gravity = Gravity.CENTER_HORIZONTAL;
-            body.setLayoutParams(p);
-        } else {
-            FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
-                    width, ViewGroup.LayoutParams.WRAP_CONTENT);
-            p.gravity = Gravity.CENTER_HORIZONTAL;
-            body.setLayoutParams(p);
-        }
+    // Measure the entire page inside the window's safe padding. A foldable can report a
+    // screen wider than 600dp even when the actual viewport is much narrower.
+    LinearLayout pageColumn(FrameLayout window) {
+        window.setBackgroundColor(bg);
+        LinearLayout page = new LinearLayout(a) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                int limit = dp(600);
+                if (MeasureSpec.getMode(widthSpec) == MeasureSpec.UNSPECIFIED
+                        || MeasureSpec.getSize(widthSpec) > limit) {
+                    widthSpec = MeasureSpec.makeMeasureSpec(limit, MeasureSpec.EXACTLY);
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        page.setOrientation(LinearLayout.VERTICAL);
+        window.addView(page, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER_HORIZONTAL));
+        return page;
     }
 
     /** The guide's words, for the device the app is now (Device.words). */

@@ -28,6 +28,7 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -330,10 +331,9 @@ public final class SettingsActivity extends Activity {
         GREY = ui.textSecondary;
         GREEN = ui.ok;
         RED = ui.error;
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(ui.bg);
-        root.setFitsSystemWindows(true);
+        FrameLayout window = new FrameLayout(this);
+        LinearLayout root = ui.pageColumn(window);
+        window.setFitsSystemWindows(true);
 
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -363,13 +363,13 @@ public final class SettingsActivity extends Activity {
         root.addView(bar);
 
         scroll = new ScrollView(this);
+        scroll.setId(R.id.page_scroll);
         body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(16), dp(4), dp(16), dp(24));
         scroll.addView(body);
-        ui.column(body);
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
-        setContentView(root);
+        setContentView(window);
 
         if (saved != null) {
             page = parsePage(saved.getString("page", Page.MAIN.name()));

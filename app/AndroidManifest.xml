@@ -93,13 +93,11 @@
             android:exported="false"
             android:label="@string/settings_title"
             android:theme="@style/Theme.Idroid"
-            android:taskAffinity="dev.idroid.panel.settings"
-            android:screenOrientation="portrait" />
+            android:taskAffinity="dev.idroid.panel.settings" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"
-            android:theme="@style/Theme.Idroid"
-            android:screenOrientation="portrait" />
+            android:theme="@style/Theme.Idroid" />
         <provider
             android:name=".WatchSettings"
             android:authorities="dev.idroid.panel.watchsettings"

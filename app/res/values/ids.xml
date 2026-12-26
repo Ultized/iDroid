@@ -2,4 +2,5 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <item type="id" name="tag_group_shapes" />
+    <item type="id" name="page_scroll" />
 </resources>

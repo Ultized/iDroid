@@ -22,6 +22,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -86,27 +87,33 @@ public final class SetupActivity extends Activity {
         AMBER = ui.warn;
         RED = ui.error;
         CARD = ui.card;
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(ui.bg);
-        int pad = dp(24);
-        root.setPadding(pad, dp(32), pad, dp(16));
-
-        stepLabel = text(root, "", 13, GREY);
-        title = text(root, "", 28, WHITE);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setPadding(0, dp(4), 0, dp(16));
+        FrameLayout window = new FrameLayout(this);
+        LinearLayout root = ui.pageColumn(window);
+        android.content.res.Configuration config = getResources().getConfiguration();
+        boolean compact = config.screenHeightDp < 480;
+        int pad = dp(config.screenWidthDp < 360 ? 16 : 24);
+        window.setPadding(pad, dp(compact ? 8 : 32), pad, dp(compact ? 4 : 16));
 
         scroll = new ScrollView(this);
+        scroll.setId(R.id.page_scroll);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(content);
+        // Let the heading scroll away on a short cover display, keeping navigation visible.
+        LinearLayout heading = compact ? content : root;
+        stepLabel = text(heading, "", 13, GREY);
+        title = text(heading, "", compact ? 22 : 28, WHITE);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPadding(0, dp(4), 0, dp(compact ? 8 : 16));
+
         body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(body);
-        ui.column(body);
+        content.addView(body);
         root.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
         LinearLayout bar = new LinearLayout(this);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(0, dp(12), 0, 0);
+        bar.setPadding(0, dp(compact ? 4 : 12), 0, 0);
         back = new Button(this);
         back.setText(R.string.back);
         back.setOnClickListener(v -> {
@@ -121,9 +128,9 @@ public final class SetupActivity extends Activity {
         primary(next);
         bar.addView(next);
         root.addView(bar);
-        setContentView(root);
-        // 下载 / 初始化向导也隐藏状态栏与导航栏；root 自身的内边距会叠加刘海安全区。
-        immersive = ImmersiveMode.attach(this, root);
+        setContentView(window);
+        // 下载 / 初始化向导也隐藏状态栏与导航栏；window 自身的内边距会叠加刘海安全区。
+        immersive = ImmersiveMode.attach(this, window);
 
         opened = Device.current(this);
         if (saved != null) {
