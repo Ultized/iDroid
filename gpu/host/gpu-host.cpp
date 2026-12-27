@@ -420,6 +420,40 @@ constexpr int kPresentDrawnMs = 50;
 // PanVK submits in bursts, so a frame's picture can arrive after the default wait.
 constexpr int kPresentDrawnPanVkMs = 250;
 
+// Android's memory is shared with the guest, and ZRAM can hide a lot of pressure. When the host
+// as a whole is short of memory (MemAvailable below 20% of MemTotal) or has more than 35% of
+// its swap in use, give idle surface cache back sooner. The thresholds are deliberately earlier
+// than Android's own low-memory kick-in, since guest allocations can push both quickly.
+// Sampled at most once a second.
+bool host_memory_tight() {
+  static std::atomic<int64_t> last_ms{-2000};
+  static std::atomic<bool> tight{false};
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+  const int64_t now_ms = static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+  int64_t last = last_ms.load(std::memory_order_relaxed);
+  if (now_ms - last >= 1000 && last_ms.compare_exchange_strong(last, now_ms)) {
+    unsigned long long total = 0, avail = 0, swap_total = 0, swap_free = 0;
+    FILE* f = fopen("/proc/meminfo", "re");
+    if (f) {
+      char line[128];
+      while (fgets(line, sizeof line, f)) {
+        unsigned long long v = 0;
+        if (sscanf(line, "MemTotal: %llu", &v) == 1) total = v;
+        else if (sscanf(line, "MemAvailable: %llu", &v) == 1) avail = v;
+        else if (sscanf(line, "SwapTotal: %llu", &v) == 1) swap_total = v;
+        else if (sscanf(line, "SwapFree: %llu", &v) == 1) swap_free = v;
+      }
+      fclose(f);
+    }
+    const bool low_avail = total && avail * 100 < total * 20;
+    const bool high_swap = swap_total && swap_free <= swap_total &&
+                           (swap_total - swap_free) * 100 > swap_total * 35;
+    tight.store(low_avail || high_swap, std::memory_order_release);
+  }
+  return tight.load(std::memory_order_acquire);
+}
+
 class Host {
  private:
   struct SurfaceReturn {
@@ -3941,17 +3975,26 @@ class Host {
                                                            std::chrono::steady_clock::time_point now,
                                                            bool expire_ttl) {
     std::vector<SurfaceReturn> out;
+    // Under host memory pressure keep only a token warm entry and expire the rest quickly.
+    // Idle blocks have no holders, so releasing them is safe and the guest can allocate them
+    // again when it needs them.
+    const bool tight = host_memory_tight();
+    const size_t presented_blocks = tight ? std::min<size_t>(max_presented_blocks, 1) : max_presented_blocks;
+    const uint64_t presented_bytes = tight ? std::min<uint64_t>(max_presented_bytes, 16ull << 20)
+                                           : max_presented_bytes;
+    const auto presented_ttl = tight ? std::chrono::milliseconds(250) : kIdlePresentedTtl;
+    const auto other_ttl = tight ? std::chrono::milliseconds(0) : kIdleOtherTtl;
     struct Candidate {
       SurfaceBlock* b;
       std::chrono::steady_clock::time_point since;
     };
     std::vector<Candidate> keep_pres, keep_other;
     uint64_t pres_bytes = 0, other_bytes = 0;
-    const size_t max_other_blocks = max_presented_blocks ? kMaxIdleOtherBlocks : 0;
-    const uint64_t max_other_bytes = max_presented_bytes ? kMaxIdleOtherBytes : 0;
+    const size_t max_other_blocks = max_presented_blocks ? (tight ? 0 : kMaxIdleOtherBlocks) : 0;
+    const uint64_t max_other_bytes = max_presented_bytes ? (tight ? 0 : kMaxIdleOtherBytes) : 0;
     for (auto& [id, b] : surfaces_) {
       if (!b.idle || b.making || b.releasing) continue;
-      const auto ttl = b.presented ? kIdlePresentedTtl : kIdleOtherTtl;
+      const auto ttl = b.presented ? presented_ttl : other_ttl;
       if (b.unheld || (expire_ttl && now >= b.idle_since && (now - b.idle_since) >= ttl)) {
         clear_idle_locked(b);
         b.releasing = true;
@@ -3980,7 +4023,7 @@ class Host {
         bytes -= b.length;
       }
     };
-    trim(keep_pres, pres_bytes, max_presented_blocks, max_presented_bytes);
+    trim(keep_pres, pres_bytes, presented_blocks, presented_bytes);
     trim(keep_other, other_bytes, max_other_blocks, max_other_bytes);
     return out;
   }
