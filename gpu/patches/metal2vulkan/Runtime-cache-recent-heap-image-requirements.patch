@@ -14,7 +14,7 @@ Signed-off-by: Zhaolong Wang <39212518+Ultized@users.noreply.github.com>
  2 files changed, 74 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 23e45e040530da2ff4a548ecf863768db74cc83e..a8e41105785d41affd6ad3b8d53007dcc292f5cd 100644
+index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..b03da5f1636cca60df617589c38e77b35c5e3927 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -723,6 +723,8 @@ pub(crate) struct Core {
@@ -26,7 +26,7 @@ index 23e45e040530da2ff4a548ecf863768db74cc83e..a8e41105785d41affd6ad3b8d53007dc
      /// What a texture's plan asks the device, kept for its life (`crate::facts`).
      pub(crate) facts: crate::facts::Facts,
      /// The raw Vulkan format features, before test overrides.
-@@ -1708,6 +1710,7 @@ impl Device {
+@@ -1720,6 +1722,7 @@ impl Device {
              samplers: Mutex::new(SamplerTable::new(sampler_cap)),
              constexprs: Mutex::new(HashMap::new()),
              linear_alignments: Mutex::new(HashMap::new()),
@@ -35,7 +35,7 @@ index 23e45e040530da2ff4a548ecf863768db74cc83e..a8e41105785d41affd6ad3b8d53007dc
              format_features_cache: Mutex::new(HashMap::new()),
              texels,
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index b4b2ade975a7a26a5ff943355d37cd783667d341..6b96682918ca294c71450e41fabb75c6f6a4f5a6 100644
+index 932b3a8baadfab58f7d10021e272f6a19e62c070..daedc6583b4ef6c690cdda155ab3b816c430f264 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -145,6 +145,31 @@ pub struct TextureDescriptor {
@@ -95,7 +95,7 @@ index b4b2ade975a7a26a5ff943355d37cd783667d341..6b96682918ca294c71450e41fabb75c6
      ) -> Result<(vk::MemoryRequirements, bool), Error> {
          let (shape, plan, _) = self.prepare(descriptor)?;
          plane_read(descriptor, &plan)?;
-@@ -13436,6 +13479,34 @@ mod sampled_view_tests;
+@@ -13446,6 +13489,34 @@ mod sampled_view_tests;
  #[path = "tests/memoryless_transient.rs"]
  mod memoryless_transient_tests;
  

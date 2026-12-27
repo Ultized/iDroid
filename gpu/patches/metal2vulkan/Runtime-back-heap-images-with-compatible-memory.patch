@@ -11,8 +11,8 @@ Signed-off-by: Zhaolong Wang <39212518+Ultized@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/README.md         |  24 ++-
  crates/metal2vulkan-runtime/src/tests/heap.rs |  32 ++--
- crates/metal2vulkan-runtime/src/texture.rs    | 151 ++++++++++--------
- 3 files changed, 108 insertions(+), 99 deletions(-)
+ crates/metal2vulkan-runtime/src/texture.rs    | 161 +++++++++---------
+ 3 files changed, 111 insertions(+), 106 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
 index 87bda7da2f0eed9528a864a737990e26849c8345..c75beab4c33bb38023840219827b0bdad11ec01a 100644
@@ -153,7 +153,7 @@ index 805ac49319a055a0e363c5e8f9aacbc163080308..a11ecdc9798b60ce1d6dae37f2ee486b
              assert_eq!(texture.gpu_resource_id().index, 0, "{name}: no index");
  
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd783667d341 100644
+index bee930ee11b4e94eeede600127158392f7a6f355..932b3a8baadfab58f7d10021e272f6a19e62c070 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2299,11 +2299,9 @@ impl Device {
@@ -239,7 +239,7 @@ index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd78
      /// query's answers ([`Device::heap_texture_size_and_align`]) as an image in the heap's memory
      /// is against its own. A `Memoryless` descriptor's is an image of its own in any heap, at any
      /// offset, its place unchecked, as plain Metal's takes none of its heap.
-@@ -2759,18 +2755,15 @@ impl Device {
+@@ -2759,25 +2755,18 @@ impl Device {
              return Ok(Source::HeapOwn(block, heap));
          }
          let core = self.core();
@@ -247,18 +247,28 @@ index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd78
 -        let private = MemoryClass::Private;
 -        // Unified memory need not mean a common memory type. Only query again
 -        // where the size query's Private type differs from the pooled Shared
--        // block's. An imported allocation keeps its own binding rules below.
+-        // block's, or when the Shared block was allocated with external DMA_BUF
+-        // export info (which forbids binding a non-external image directly:
+-        // VUID-vkBindImageMemory-memory-02728). An imported allocation keeps
+-        // its own binding rules below.
 -        if block.memory.class == MemoryClass::Shared
 -            && (!core.unified_memory()
+-                || block.memory.is_exported_dmabuf()
 -                || (block.memory.own.is_none() && shared != core.memory_type(private)))
 -        {
 +        // Even on unified memory, Vulkan can expose disjoint memory types for buffers
 +        // and optimal images. Preserve placement checks and heap hazards in that case,
 +        // but let the texture allocator choose an image-compatible type.
-+        let separate = block.memory.class == MemoryClass::Shared && !core.unified_memory();
++        // Exported DMA_BUF memory cannot back a non-external image either
++        // (VUID-vkBindImageMemory-memory-02728), even with matching type bits.
++        let separate = block.memory.class == MemoryClass::Shared
++            && (!core.unified_memory() || block.memory.is_exported_dmabuf());
 +        if separate || block.memory.own.is_none() {
              let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
--            if !core.unified_memory() || requirements.memory_type_bits & (1 << shared) == 0 {
+-            if !core.unified_memory()
+-                || block.memory.is_exported_dmabuf()
+-                || requirements.memory_type_bits & (1 << shared) == 0
+-            {
 -                let fit = heap_fit(core, descriptor, private, &requirements, dedicated)?;
 +            let block_type = 1 << core.memory_type(block.memory.class);
 +            if separate || requirements.memory_type_bits & block_type == 0 {
@@ -266,7 +276,7 @@ index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd78
                  heap_place(heap, offset, fit, block.memory.base(), block.memory.len)?;
                  return Ok(Source::HeapOwn(block, heap));
              }
-@@ -7270,7 +7263,7 @@ enum Source<'a> {
+@@ -7284,7 +7273,7 @@ enum Source<'a> {
      Plain,
      /// A block, a heap's range of it, and the texture's offset in the heap.
      Heap(Arc<Block>, HeapRange, u64),
@@ -275,7 +285,7 @@ index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd78
      /// the image cannot share it, and a `Memoryless` descriptor's in any heap
      /// ([`Device::new_heap_texture`]).
      HeapOwn(Arc<Block>, HeapRange),
-@@ -7376,22 +7369,21 @@ fn image_info<'a, 'b: 'a>(
+@@ -7390,22 +7379,21 @@ fn image_info<'a, 'b: 'a>(
      }
  }
  
@@ -302,7 +312,7 @@ index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd78
          return Err(Error::Unsupported(Gap::HeapTexture {
              pixel_format: d.pixel_format,
          }));
-@@ -7403,6 +7395,51 @@ fn heap_fit(
+@@ -7417,6 +7405,51 @@ fn heap_fit(
      })
  }
  
@@ -354,7 +364,7 @@ index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd78
  /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
  /// requires an allocation of its own for it.
  fn image_requirements(
-@@ -7412,7 +7449,10 @@ fn image_requirements(
+@@ -7426,7 +7459,10 @@ fn image_requirements(
      plan: &Plan,
  ) -> (vk::MemoryRequirements, bool) {
      let mut list = plan.format_list();
@@ -365,7 +375,7 @@ index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd78
      let mut dedicated = vk::MemoryDedicatedRequirements::default();
      let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
      let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
-@@ -7489,40 +7529,8 @@ impl Made {
+@@ -7503,40 +7539,8 @@ impl Made {
          let mut compression =
              vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
          let mut info = image_info(d, shape, plan, &mut list);
@@ -408,7 +418,7 @@ index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd78
          }
          let mut external = vk::ExternalMemoryImageCreateInfo::default();
          let planes = explicit_planes(bind);
-@@ -7623,7 +7631,8 @@ impl Made {
+@@ -7637,7 +7641,8 @@ impl Made {
          } = bind
          {
              let dedicated = dedicated.requires_dedicated_allocation != vk::FALSE;
