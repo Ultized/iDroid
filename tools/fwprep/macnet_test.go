@@ -62,6 +62,94 @@ func readServices(t *testing.T, path string) map[string]any {
 	return doc["NetworkServices"].(map[string]any)
 }
 
+func TestMacNetworkService(t *testing.T) {
+	for _, tc := range []string{"managed", "no daemon", "manual", "existing ID", "broken link", "multiple locations", "ambiguous en0"} {
+		t.Run(tc, func(t *testing.T) {
+			cfg := map[string]any{"ConfigMethod": "DHCP"}
+			if tc == "manual" {
+				cfg["ConfigMethod"] = "Manual"
+			}
+			root, path := macNetFixture(t, cfg, testV4)
+			if tc != "no daemon" {
+				daemon := filepath.Join(root, "usr/libexec/idroid-dns")
+				if err := os.MkdirAll(filepath.Dir(daemon), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(daemon, nil, 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			services := readServices(t, path)
+			en0 := services["S1"].(map[string]any)
+			en0["UserDefinedName"] = "Home"
+			en0["Proxies"] = map[string]any{"HTTPProxy": "localhost"}
+			en0["DNS"] = map[string]any{"ServerAddresses": []any{"192.0.2.8"}}
+			order := []any{"S2", "S1"}
+			links := map[string]any{
+				"S1": map[string]any{"__LINK__": "/NetworkServices/S1"},
+				"S2": map[string]any{"__LINK__": "/NetworkServices/S2"},
+			}
+			network := map[string]any{
+				"Service": links,
+				"Global":  map[string]any{"IPv4": map[string]any{"ServiceOrder": order}},
+			}
+			sets := map[string]any{"A": map[string]any{"Network": network}}
+			switch tc {
+			case "existing ID":
+				services[wifiServiceID] = map[string]any{"UserDefinedName": "Existing"}
+			case "broken link":
+				delete(links, "S1")
+			case "multiple locations":
+				sets["B"] = map[string]any{}
+			case "ambiguous en0":
+				services["S2"] = en0
+			}
+			doc := map[string]any{"CurrentSet": "/Sets/A", "Sets": sets, "NetworkServices": services}
+			b, err := plist.Marshal(doc, plist.BinaryFormat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, b, 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := syncMacEthernet(root); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]any{}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := plist.Unmarshal(raw, &got); err != nil {
+				t.Fatal(err)
+			}
+			id := "S1"
+			if tc == "managed" {
+				id = wifiServiceID
+				order[1] = id
+				delete(links, "S1")
+				links[id] = map[string]any{"__LINK__": "/NetworkServices/" + id}
+			}
+			gotServices := got["NetworkServices"].(map[string]any)
+			if !reflect.DeepEqual(got["Sets"], sets) || len(gotServices) != len(services) {
+				t.Fatalf("unexpected service links or order: %v", got)
+			}
+			svc := gotServices[id].(map[string]any)
+			for _, key := range []string{"UserDefinedName", "Proxies", "DNS", "Interface"} {
+				if !reflect.DeepEqual(svc[key], en0[key]) {
+					t.Errorf("lost %s: %v", key, svc)
+				}
+			}
+			if err := syncMacEthernet(root); err != nil {
+				t.Fatal(err)
+			}
+			if again, err := os.ReadFile(path); err != nil || !reflect.DeepEqual(again, raw) {
+				t.Errorf("second boot changed preferences: %v", err)
+			}
+		})
+	}
+}
+
 // 192.168.1.105/24 via 192.168.1.1 with a default route, after an address without one.
 var testV4 = []byte{
 	10, 0, 0, 9, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,

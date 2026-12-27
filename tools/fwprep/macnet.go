@@ -173,6 +173,9 @@ func syncMacEthernetWithSource(root string, ipv4Source func() net.IP) error {
 			changed = true
 		}
 	}
+	if _, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns")); err == nil && alignMacNetworkService(doc) {
+		changed = true
+	}
 	if !changed {
 		return nil
 	}
@@ -185,6 +188,64 @@ func syncMacEthernetWithSource(root string, ipv4Source func() net.IP) error {
 		return err
 	}
 	return writeFileAtomicMode(path, out, st.Mode().Perm())
+}
+
+// idroid-dns publishes State:/Network/Service/dev.idroid.en0. IPMonitor names
+// that ID as PrimaryService, so SCNetworkServiceCopy must find the same ID in
+// preferences for clients to read or change the system proxy. Move the entire
+// managed service in place, keeping its name, protocols and position. Restrict
+// this migration to the default single location so other locations cannot
+// lose a reference to a shared service.
+func alignMacNetworkService(doc map[string]any) bool {
+	services, _ := doc["NetworkServices"].(map[string]any)
+	if _, exists := services[wifiServiceID]; exists {
+		return false
+	}
+	sets, _ := doc["Sets"].(map[string]any)
+	current, _ := doc["CurrentSet"].(string)
+	if len(sets) != 1 || !strings.HasPrefix(current, "/Sets/") {
+		return false
+	}
+	set, _ := sets[strings.TrimPrefix(current, "/Sets/")].(map[string]any)
+	network, _ := set["Network"].(map[string]any)
+	links, _ := network["Service"].(map[string]any)
+	if _, exists := links[wifiServiceID]; exists {
+		return false
+	}
+	global, _ := network["Global"].(map[string]any)
+	ipv4, _ := global["IPv4"].(map[string]any)
+	order, _ := ipv4["ServiceOrder"].([]any)
+	index := -1
+	for i, item := range order {
+		id, ok := item.(string)
+		if !ok || id == "" || id == wifiServiceID {
+			return false
+		}
+		svc, _ := services[id].(map[string]any)
+		iface, _ := svc["Interface"].(map[string]any)
+		if iface["DeviceName"] != "en0" {
+			continue
+		}
+		cfg, _ := svc["IPv4"].(map[string]any)
+		link, _ := links[id].(map[string]any)
+		if index >= 0 || cfg[macAutoIPv4Key] != true || cfg["ConfigMethod"] != "Manual" ||
+			link["__LINK__"] != "/NetworkServices/"+id {
+			return false
+		}
+		index = i
+	}
+	if index < 0 {
+		return false
+	}
+	id := order[index].(string)
+	link := links[id].(map[string]any)
+	link["__LINK__"] = "/NetworkServices/" + wifiServiceID
+	links[wifiServiceID] = link
+	delete(links, id)
+	services[wifiServiceID] = services[id]
+	delete(services, id)
+	order[index] = wifiServiceID
+	return true
 }
 
 // syncMacDNS updates svc's DNS ServerAddresses only when the list is unconfigured or still
