@@ -252,6 +252,8 @@ uint64_t absolute_time() { return mock_time; }
 }  // namespace commpage
 namespace identity {
 bool ios() { return false; }
+bool mac_guest = false;
+bool mac() { return mac_guest; }
 }  // namespace identity
 namespace proc {
 void* shared_slot(const char* name, size_t size) {
@@ -1258,6 +1260,11 @@ static void necp_monitor() {
   if (!mkdtemp(dir)) { check("NECP temporary directory", false); return; }
   test_root = std::string(dir) + "/root";
   check("NECP offline network", mkdir(test_root.c_str(), 0700) == 0 && publish_route(false));
+  const std::string lib = test_root + "/Library", prefs = lib + "/Preferences";
+  const std::string sc = prefs + "/SystemConfiguration";
+  check("NECP macOS configuration directory", !mkdir(lib.c_str(), 0700) && !mkdir(prefs.c_str(), 0700) &&
+        !mkdir(sc.c_str(), 0700));
+  identity::mac_guest = true;
   // F_GETLK must see a lock owned by another process, as with the Android panel.
   int ready[2], stop[2];
   if (pipe(ready) || pipe(stop)) abort();
@@ -1395,6 +1402,48 @@ static void necp_monitor() {
     trap::necp_route_tick();
     check("NECP clearing network-dns drains update",
           consume(first, true) && consume(first, true) && consume(second, true));
+  }
+  {
+    const auto file = sc + "/preferences.plist";
+    auto publish_proxy = [&](bool enabled) {
+      const char* xml =
+          "<plist><dict><key>CurrentSet</key><string>/Sets/A</string>"
+          "<key>Sets</key><dict><key>A</key><dict><key>Network</key><dict><key>Service</key>"
+          "<dict><key>dev.idroid.en0</key><dict><key>__LINK__</key>"
+          "<string>/NetworkServices/dev.idroid.en0</string></dict></dict></dict></dict></dict>"
+          "<key>NetworkServices</key><dict><key>dev.idroid.en0</key><dict>"
+          "<key>Interface</key><dict><key>DeviceName</key><string>en0</string></dict>"
+          "<key>Proxies</key><dict><key>HTTPSEnable</key><integer>%d</integer>"
+          "<key>HTTPSProxy</key><string>127.0.0.1</string><key>HTTPSPort</key><integer>8888</integer>"
+          "<key>ExceptionsList</key><array><string>*.local</string></array></dict></dict></dict></dict></plist>";
+      FILE* f = fopen(file.c_str(), "w");
+      if (!f) return false;
+      int n = fprintf(f, xml, int(enabled));
+      if (fclose(f) || n <= 0) return false;
+      trap::necp_route_event();
+      return readable(first) && readable(second);
+    };
+    uint8_t proxy_uuid[16]{}, next_uuid[16]{};
+    uint32_t enabled_gen = 0, disabled_gen = 0;
+    std::string plist;
+    check("NECP proxy-only change reaches existing clients", publish_proxy(true) &&
+          consume(first, true, &enabled_gen, proxy_uuid) && consume(first, true) && consume(second, true));
+    check("NECP ProxyAgent carries just the active proxy dictionary and keeps DNS",
+          memcmp(dns_uuid, proxy_uuid, 16) && !copy_agent(first, dns_uuid, 2048, nullptr, nullptr).err &&
+          !copy_agent(first, proxy_uuid, 2048, nullptr, &plist).err &&
+          !strcmp(reinterpret_cast<char*>(gmem + 2048 + 48), "ProxyAgent") &&
+          plist.find("<array>") < plist.find("<dict>") && plist.find("<integer>8888</integer>") != std::string::npos &&
+          plist.find("*.local") != std::string::npos && plist.find("NetworkServices") == std::string::npos);
+    check("NECP disabling the proxy withdraws its agent", publish_proxy(false) &&
+          consume(first, true, &disabled_gen, next_uuid) && consume(first, true) && consume(second, true) &&
+          disabled_gen > enabled_gen && !memcmp(next_uuid, dns_uuid, 16) &&
+          copy_agent(first, proxy_uuid, 2048, nullptr, nullptr).err == darwin::ENOENT_);
+    unlink(file.c_str());
+    trap::necp_route_event();
+    identity::mac_guest = false;
+    rmdir(sc.c_str());
+    rmdir(prefs.c_str());
+    rmdir(lib.c_str());
   }
   check("NECP same route stays quiet", publish_route(true) && !readable(first) && !readable(second));
   check("NECP a new source on the same route wakes clients",

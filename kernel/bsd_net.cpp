@@ -51,6 +51,7 @@
 #include "wifi.h"
 #include "memobj.h"
 #include "network_route.h"
+#include "network_proxy.h"
 #include "path.h"
 #include "shm.h"
 #include "tcp_endpoints.h"
@@ -4410,6 +4411,9 @@ struct NecpState {
   NetworkRoute route;
   uint32_t generation = 1;
   uint32_t dns_hash = 0;  // active host IPv4 DNS server list digest
+  uint32_t proxy_size = 0;
+  char proxy_data[network_proxy::kMaxData];
+  std::string_view proxy() const { return {proxy_data, proxy_size}; }
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -4665,6 +4669,10 @@ void start_route_watch() {
       close(fd);
       fd = -1;
     }
+    if (fd >= 0 && identity::mac()) {
+      auto dir = std::string(path::root()) + network_proxy::kDirectory;
+      inotify_add_watch(fd, dir.c_str(), IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE);
+    }
   }
   if (kevent::watch_network(fd)) {
     g_route_source = fd;
@@ -4695,7 +4703,7 @@ uint64_t g_route_last_up = 0;      // guarded by g_necp_lock
 NetworkRoute g_route_last;       // guarded by g_necp_lock
 bool g_route_seen_up = false;      // guarded by g_necp_lock
 
-void refresh_route() {
+void refresh_route(bool notified = false) {
   auto route = network_route();
   // A later open can consume the probe's last slot. Only the optional
   // retry watch yields; resample before applying the existing route grace.
@@ -4721,13 +4729,15 @@ void refresh_route() {
   }
   // Preserve main's DNS-only changes, and notify same-address transport/cost changes too.
   const uint32_t dns_hash = route.routed() ? host_dns4_hash() : 0;
+  static network_proxy::Cache proxies;  // g_necp_lock
+  const auto proxy = route.routed() && identity::mac() ? proxies.read_for(path::root(), notified) : std::string_view{};
   uint32_t generation = 0;
   bool changed = false;
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
     necp_withdraw_claimed(state, desc.fds.front().number);
-    bool different = state.route != route || state.dns_hash != dns_hash;
+    bool different = state.route != route || state.dns_hash != dns_hash || state.proxy() != proxy;
     changed |= different || (generation && generation != state.generation);
     generation = std::max(generation, state.generation + different);
   }
@@ -4736,9 +4746,12 @@ void refresh_route() {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
     if (state.generation > generation ||
-        (state.route == route && state.dns_hash == dns_hash && state.generation == generation)) continue;
+        (state.route == route && state.dns_hash == dns_hash && state.proxy() == proxy &&
+         state.generation == generation)) continue;
     state.route = route;
     state.dns_hash = dns_hash;
+    state.proxy_size = static_cast<uint32_t>(proxy.size());
+    if (!proxy.empty()) memcpy(state.proxy_data, proxy.data(), proxy.size());
     state.generation = generation;
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
@@ -4771,6 +4784,11 @@ Sys necp_open() {
 constexpr uint8_t kDnsAgentUuid[16] = {
     0x69, 0x64, 0x72, 0x6f, 0x69, 0x64, 0x44, 0x4e,
     0x93, 0x41, 0x67, 0x65, 0x6e, 0x74, 0x00, 0x01,
+};
+
+constexpr uint8_t kProxyAgentUuid[16] = {
+    0x69, 0x64, 0x72, 0x6f, 0x69, 0x64, 0x40, 0x50,
+    0x92, 0x6f, 0x78, 0x79, 0x00, 0x00, 0x00, 0x01,
 };
 
 // Serializes the nw_resolver_config plist carried by en0's SystemConfig/DNSAgent netagent
@@ -4811,7 +4829,7 @@ size_t format_dns_agent_plist(char* out, size_t cap) {
 // policy result, then, with a route, the interface it routes through, the effective MTU,
 // en0's DNS config netagent, and that interface again, as its generation and index.
 // TLVs have a one-byte type and a 32-bit length.
-size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out) {
+size_t necp_result(const uint8_t* id, bool up, uint32_t generation, bool proxy, uint8_t* out) {
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
     out[n] = type;
@@ -4833,12 +4851,16 @@ size_t necp_result(const uint8_t* id, bool up, uint32_t generation, uint8_t* out
     static_assert(sizeof(agent) == 20);
     memcpy(agent.uuid, kDnsAgentUuid, sizeof kDnsAgentUuid);
     put(6, &agent, sizeof agent);                             // NECP_CLIENT_RESULT_NETAGENT
+    if (proxy) {
+      memcpy(agent.uuid, kProxyAgentUuid, sizeof kProxyAgentUuid);
+      put(6, &agent, sizeof agent);
+    }
     const uint32_t iface[2] = {generation, kInterfaceIndex};  // INTERFACE: generation, index
     put(8, iface, sizeof iface);
   }
   return n;
 }
-constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 4 * 5 + 4 + 4 + 20 + 8;
+constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 5 * 5 + 4 + 4 + 2 * 20 + 8;
 
 // The process a client's parameters delegate it to: NECP_CLIENT_PARAMETER_DELEGATED_UPID, its
 // unique id. 0: none. A value shorter than the id is not one, as in XNU.
@@ -4934,24 +4956,27 @@ Sys necp_action(const uint64_t* a) {
     if (!copy_in(req_uuid, id_addr, sizeof req_uuid)) return Sys::fail(d::EFAULT_);
     auto& state = *owner->state;
     if (!state.nclients || g_route_source < 0) refresh_route();
-    bool up = false;
+    const bool proxy = !memcmp(req_uuid, kProxyAgentUuid, sizeof req_uuid);
+    if (!proxy && memcmp(req_uuid, kDnsAgentUuid, sizeof req_uuid)) return Sys::fail(d::ENOENT_);
+    std::string proxy_plist;
     {
       shm::Hold hold(state.lock);
-      up = state.route.routed();
+      if (!state.route.routed() || (proxy && !state.proxy_size)) return Sys::fail(d::ENOENT_);
+      if (proxy) proxy_plist = state.proxy();
     }
-    if (!up || memcmp(req_uuid, kDnsAgentUuid, sizeof kDnsAgentUuid) != 0) return Sys::fail(d::ENOENT_);
     char plist[640];
-    const size_t data_len = format_dns_agent_plist(plist, sizeof plist);
+    const size_t data_len = proxy ? proxy_plist.size() : format_dns_agent_plist(plist, sizeof plist);
     const size_t total = sizeof(NetAgentHeader) + data_len;
     if (size < total) return Sys::fail(d::EINVAL_);
     NetAgentHeader hdr{};
-    memcpy(hdr.uuid, kDnsAgentUuid, sizeof kDnsAgentUuid);
+    memcpy(hdr.uuid, req_uuid, sizeof req_uuid);
     snprintf(hdr.domain, sizeof hdr.domain, "SystemConfig");
-    snprintf(hdr.type, sizeof hdr.type, "DNSAgent");
-    snprintf(hdr.desc, sizeof hdr.desc, "DNS Agent");
+    snprintf(hdr.type, sizeof hdr.type, "%s", proxy ? "ProxyAgent" : "DNSAgent");
+    snprintf(hdr.desc, sizeof hdr.desc, "%s", proxy ? "ProxyAgent-_defaultProxy" : "DNS Agent");
     hdr.flags = 0x3u;  // NETAGENT_FLAG_REGISTERED | NETAGENT_FLAG_ACTIVE
     hdr.data_size = static_cast<uint32_t>(data_len);
-    if (!copy_out(buf_addr, &hdr, sizeof hdr) || !copy_out(buf_addr + sizeof hdr, plist, data_len))
+    if (!copy_out(buf_addr, &hdr, sizeof hdr) ||
+        !copy_out(buf_addr + sizeof hdr, proxy ? proxy_plist.data() : plist, data_len))
       return Sys::fail(d::EFAULT_);
     return Sys::ok();
   }
@@ -5072,7 +5097,7 @@ Sys necp_action(const uint64_t* a) {
       if (!c) return Sys::fail(d::ENOENT_);
       if (action != 4 && c->read) return Sys::ok();  // nothing new
       uint8_t out[kNecpResultMax];
-      size_t n = necp_result(c->id, state.route.routed(), state.generation, out);
+      size_t n = necp_result(c->id, state.route.routed(), state.generation, state.proxy_size != 0, out);
       if (size < n) {
         if (action == 26) c->read = true;
         state.sync(fd);
@@ -5355,8 +5380,9 @@ void necp_route_event() {
   for (ssize_t pos = 0; pos < n;) {
     const auto* e = reinterpret_cast<const inotify_event*>(buf + pos);
     if ((e->mask & IN_Q_OVERFLOW) ||
-        (e->len && (!strcmp(e->name, "network-v4") || !strcmp(e->name, "network-dns")))) {
-      refresh_route();
+        (e->len && (!strcmp(e->name, "network-v4") || !strcmp(e->name, "network-dns") ||
+                    !strcmp(e->name, "preferences.plist")))) {
+      refresh_route(true);
       break;
     }
     pos += sizeof(*e) + e->len;

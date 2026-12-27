@@ -816,7 +816,13 @@ the app's network access:
   direct route, the daemon publishes a supplemental resolver matching the root domain. It
   checks the link, IPv4, DNS and proxy keys every 10 seconds, including after a configd
   restart. Proxy publication is independent of IPv4/DNS publication. The macOS daemon
-  leaves proxy management to macOS.
+  leaves proxy management to macOS. For the managed macOS en0 service, fwprep aligns
+  the service ID in the single active location with the primary service published by
+  idroid-dns. ikernel reads that service's enabled proxy dictionary from the XML
+  SystemConfiguration preferences and includes a SystemConfig/ProxyAgent alongside
+  DNSAgent in NECP path results. Changes to the proxy alone refresh existing clients.
+  Network.framework chooses the proxy for each request. Applications using raw
+  sockets can still connect directly.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
