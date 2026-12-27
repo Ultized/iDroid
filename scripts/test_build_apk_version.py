@@ -55,9 +55,10 @@ class ApkVersion(unittest.TestCase):
 
     def test_tagged_checkout(self):
         def git(*args):
-            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
-                            *args], cwd=self.root, env={**self.env, "PATH": os.environ["PATH"]},
-                           check=True, capture_output=True, timeout=30)
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                cwd=self.root, env={**self.env, "PATH": os.environ["PATH"]}, text=True, timeout=30,
+            ).strip()
 
         git("init")
         git("commit", "--allow-empty", "-m", "first")
@@ -65,6 +66,13 @@ class ApkVersion(unittest.TestCase):
         git("tag", "v0.3")
         self.check_version("0.3", "2")
         self.check_version("release", "23", VERSION_NAME="release", VERSION_CODE="23")
+        git("add", "scripts/build-apk.sh")
+        git("commit", "-m", "development")
+        version = "0.3-" + git("rev-parse", "--short=8", "HEAD")
+        self.check_version(version, "3")
+        with (self.root / "scripts/build-apk.sh").open("a") as script:
+            script.write("\n# local change\n")
+        self.check_version(version + "-dirty", "3")
 
 
 if __name__ == "__main__":

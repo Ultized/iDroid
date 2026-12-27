@@ -30,12 +30,12 @@ D8="$(tool d8)"
 ZIPALIGN="$(tool zipalign)"
 APKSIGNER="$(tool apksigner)"
 O=build/apk
-# The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
-# it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
-# is the number of commits, which only grows. Without git (a source archive) VERSION_NAME and
-# VERSION_CODE give them.
+# A clean release tag keeps its version. Development builds append the short commit
+# ID (0.3-abc12345) and mark uncommitted changes. The commit count is the version code.
+# VERSION_NAME and VERSION_CODE can override these, including for source archives.
 if [ -z "$VERSION_NAME" ]; then
-  VERSION_NAME="$(git describe --tags --match 'v[0-9]*' --dirty 2>/dev/null | sed 's/^v//')"
+  VERSION_NAME="$(git describe --tags --match 'v[0-9]*' --long --abbrev=8 --dirty 2>/dev/null |
+    sed -E 's/^v//; s/-0-g[[:xdigit:]]+$//; s/-[0-9]+-g([[:xdigit:]]+)(-dirty)?$/-\1\2/')"
   [ -n "$VERSION_NAME" ] || { VERSION_NAME=0.0-unknown; echo "build-apk.sh: no git tag: version $VERSION_NAME"; }
 fi
 if [ -z "$VERSION_CODE" ]; then
