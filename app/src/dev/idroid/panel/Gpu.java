@@ -195,7 +195,7 @@ final class Gpu {
      * host for the wallpapers alone is told of.
      */
     static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter, boolean enableCamera) {
-        return start(c, home, display, lighter, enableCamera, null);
+        return start(c, home, display, lighter, enableCamera, null, null);
     }
 
     /**
@@ -206,6 +206,15 @@ final class Gpu {
      */
     static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
             boolean enableCamera, Runnable beforeOptions) {
+        return start(c, home, display, lighter, enableCamera, beforeOptions, null);
+    }
+
+    /**
+     * As above, with the chosen Duo panel (width, height, ppi) so the GPU host's window and the
+     * geometry the kernel publishes are the same screen.
+     */
+    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
+            boolean enableCamera, Runnable beforeOptions, int[] duoPanel) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -249,6 +258,8 @@ final class Gpu {
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
+                } else if (device == Device.DUO && duoPanel != null) {
+                    Collections.addAll(cmd, "--mode", duoPanel[0] + "x" + duoPanel[1]);
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {

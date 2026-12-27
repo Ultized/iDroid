@@ -270,6 +270,15 @@ var padFills = map[string][]byte{
 	"board-id":                u32(0x04),
 }
 
+// What differs on the iPhone Duo (iPhone19,4, board V68, chip 0x8160): the chip and the
+// identifying serials. Its fuse state and display scale are the phone's: it has SpringBoard
+// and an activation to be past.
+var duoFills = map[string][]byte{
+	"serial-number":     []byte("F2LXJ0NN0V68\x00"),
+	"mlb-serial-number": []byte("C07V68000000000AB\x00"),
+	"chip-id":           u32(0x8160),
+}
+
 func doubleScaleAdded() map[string][]kv {
 	chosen := append([]kv{}, phoneAdded["chosen"]...)
 	return map[string][]kv{"chosen": append(chosen, kv{"display-scale", vData(u32(2))})}
@@ -441,6 +450,9 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	}
 	if strings.HasPrefix(cstr(m), "iPad") {
 		deviceFills, deviceAdded = padFills, doubleScaleAdded()
+	}
+	if cstr(m) == "iPhone19,4" {
+		deviceFills, deviceAdded = duoFills, phoneAdded
 	}
 	homeView := cstr(m) == "HomeAccessory17,1"
 	if homeView {

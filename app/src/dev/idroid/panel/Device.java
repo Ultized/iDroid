@@ -31,6 +31,24 @@ enum Device {
             new long[] {51588L, 8965061L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
+    /**
+     * iPhone Duo, the foldable: iOS 27.3 (24C69), board V68 (Ap,TargetType v68), chip 0x8160.
+     * Its firmware is laid out as the phone's: DeviceTree.v68ap.im4p, the OS cryptex
+     * 141-80832-108.dmg.aea and the System volume 141-81758-100.dmg.aea. The App cryptex
+     * (141-82350-110.dmg) is left out, as the phone's is.
+     */
+    DUO("iPhone19,4", "iPhone Duo", "iPhone", "iOS", "27.3", "24C69", "duo",
+            "https://updates.cdn-apple.com/2026FallFCS/93115af1-9373-4350-9831-bb3913739d1a/"
+                    + "iPhone19,4_27.3_24C69_Restore.ipsw",
+            14397793469L,
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.v68ap.im4p",
+                    "141-80832-108.dmg.aea",
+                    "141-81758-100.dmg.aea"
+            },
+            new long[] {74565L, 2483027968L, 10066329600L},
+            new long[] {16_460_000_000L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            60_000_000_000L, 1878f / 2670f, 1878),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
     WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
@@ -152,7 +170,7 @@ enum Device {
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
     boolean ios() {
-        return this == PHONE || this == PAD;
+        return this == PHONE || this == DUO || this == PAD;
     }
 
     /** Whether the device runs tvOS, as an Apple TV and a HomeView do. */
@@ -200,7 +218,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH, TV, HOMEVIEW};
+        return new Device[] {PHONE, DUO, PAD, MAC, WATCH, TV, HOMEVIEW};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
@@ -240,6 +258,42 @@ enum Device {
                 .getBoolean(PhoneDisplay.IMMERSIVE, false);
         return new PhoneDisplay(points, quality, power != null && power.isPowerSaveMode(),
                 Math.min(w, h), longSide, navigation, immersive);
+    }
+
+    /** The Duo's inner (folding) and outer panels: {width, height, ppi}. */
+    static final int[] DUO_INNER = {1878, 2670, 430};
+    static final int[] DUO_OUTER = {1398, 2034, 460};
+
+    /** The host's own display, the one the guest's picture is drawn into. */
+    static android.view.Display hostDisplay(Context c) {
+        android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);
+        return dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+    }
+
+    /**
+     * The Duo screen matching the host's own shape: the inner panel when the host is unfolded
+     * (wider aspect), the outer panel when it is the narrow cover display.
+     */
+    static int[] duoPanel(android.view.Display d) {
+        int w = 0, h = 0;
+        if (d != null) {
+            android.view.Display.Mode mode = d.getMode();
+            if (mode != null) {
+                w = mode.getPhysicalWidth();
+                h = mode.getPhysicalHeight();
+            }
+        }
+        if (w <= 0 || h <= 0) return DUO_INNER.clone();
+        final float host = (float) Math.max(w, h) / Math.min(w, h);
+        final float inner = (float) DUO_INNER[1] / DUO_INNER[0];
+        final float outer = (float) DUO_OUTER[1] / DUO_OUTER[0];
+        return Math.abs(host - inner) <= Math.abs(host - outer) ? DUO_INNER.clone() : DUO_OUTER.clone();
+    }
+
+    /** The Duo screen as the kernel and GPU host are told of it: WxH@PPI. */
+    static String duoPanelSpec(android.view.Display d) {
+        int[] p = duoPanel(d);
+        return p[0] + "x" + p[1] + "@" + p[2];
     }
 
     /** {@link PhoneDisplay#cameraHole} of this phone, for a picture that begins at the panel's top. */

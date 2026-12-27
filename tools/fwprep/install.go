@@ -63,6 +63,10 @@ const (
 // The firmwares install knows, by device. Device.java lists the same IPSW members.
 var firmwares = map[string]firmwareSet{
 	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, appCryptexImage, appCryptexSize, deviceTree, deviceTreeSize, "", 0},
+	// iPhone Duo, the foldable: iOS 27.3 (24C69), board V68, chip 0x8160. OS cryptex
+	// 141-80832-108.dmg.aea, System volume 141-81758-100.dmg.aea, tree DeviceTree.v68ap.im4p.
+	// The App cryptex 141-82350-110.dmg is left out, as the phone's is.
+	"iPhone19,4": {14397793469, "141-81758-100.dmg.aea", 10066329600, "141-80832-108.dmg.aea", 2483027968, "", 0, "DeviceTree.v68ap.im4p", 74633, "", 0},
 	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613, "", 0},
 	// MacBook Pro (14-inch PROLED XDR, M5 Pro), macOS 27.3 (26C62).
 	macDevice: {25967679363, "141-78788-086.dmg.aea", 11274289152, "141-78703-088.dmg.aea", 2483027968, "141-78526-089.dmg", 54525952, "DeviceTree.k114sap.im4p", 105411, "", 0},

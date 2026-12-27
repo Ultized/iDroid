@@ -29,6 +29,8 @@ var panels = map[string][3]int{
 	"Mac17,13":       {3024, 1986, 254}, // MacBook Pro 14" PROLED XDR, M5 Pro
 	// iPad mini (6th generation)
 	"iPad14,1": {1488, 2266, 326}, "iPad14,2": {1488, 2266, 326},
+	// iPhone Duo, the foldable: inner (folding) panel; the outer panel is 1398x2034 at 460 ppi.
+	"iPhone19,4": {1878, 2670, 430},
 }
 
 // writeIdentity writes or removes the identity beside the registry in dir, which is
