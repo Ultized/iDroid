@@ -811,9 +811,28 @@ func rewriteCode(b []byte, m mapping, o Options, tsd *[]uint64) int {
 	return n
 }
 
+// Match kernel/plain_forms.h for the arm64e_x1 slice. The shared cache is
+// outside the per-process instruction ranges that ikernel rewrites on fault.
+func plainX1(w uint32) uint32 {
+	switch {
+	case w&0xfff80000 == 0x55200000, w&0xffffffe0 == 0xd65f0be0, w&0xffffffe0 == 0xd65f0fe0:
+		return insnRet
+	case w&0xfffc0000 == 0xf3a00000, w&0xffff8000 == 0xdac18000:
+		return insnNop
+	case w&0x7fe00000 == 0x1b600000:
+		// MADDPT and MSUBPT retain the subtract bit and all operands.
+		return w &^ 0x00600000
+	case w&0x3fe0e000 == 0x1a002000:
+		// ADDPT and SUBPT use the same three shift bits as shifted ADD/SUB.
+		return w&0xc01f1fff | 0x0b000000
+	}
+	return 0
+}
+
 // rewriteImage rewrites the instruction sections, as far as they lie in m, of the image whose
 // Mach-O header is at h in the file.
 func rewriteImage(b []byte, m mapping, h uint64, o Options, tsd *[]uint64) int {
+	x1 := len(b) >= 16 && string(b[:16]) == "dyld_v1arm64ex1\x00"
 	n, end := 0, m.foff+m.size
 	ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
 	if cmdsEnd > end {
@@ -854,6 +873,9 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options, tsd *[]uint64) int {
 					*tsd = append(*tsd, (addr+off-from)<<5|uint64(w&31))
 				}
 				p := plainPauth(w)
+				if x1 && p == 0 {
+					p = plainX1(w)
+				}
 				if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
 					p = insnNop
 				}
@@ -973,11 +995,19 @@ func selectCodePatches(dir string) {
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
-	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	main := cacheMain(dir)
+	if main == "" {
+		return
+	}
+	f, err := os.Open(filepath.Join(dir, main))
 	if err != nil {
 		return
 	}
 	defer f.Close()
+	magic := make([]byte, 16)
+	if _, err := f.ReadAt(magic, 0); err != nil {
+		return
+	}
 	uuid := make([]byte, 16)
 	if _, err := f.ReadAt(uuid, 0x58); err != nil {
 		return
@@ -1006,6 +1036,13 @@ func selectCodePatches(dir string) {
 			replaced.words = map[uint64]uint32{}
 			replaced.Unlock()
 		}
+	}
+	// The patches above were made for the older cache format (dyld_v1arm64e). The newer
+	// one (dyld_v1arm64ex1, the A20 Pro's system) lays its images out differently, so the
+	// addresses do not match: do not apply them there.
+	if bytes.HasPrefix(magic, []byte("dyld_v1arm64ex")) {
+		activePatches = nil
+		return
 	}
 }
 
@@ -1138,7 +1175,11 @@ const alwaysFile = "idroid-always"
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
-	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	name := cacheMain(dir)
+	if name == "" {
+		return nil
+	}
+	main := filepath.Join(dir, name)
 	f, err := os.Open(main)
 	if os.IsNotExist(err) {
 		return nil
@@ -1410,10 +1451,36 @@ func discardCacheFile(name string) bool {
 		return false
 	}
 	switch filepath.Ext(name) {
-	case ".atlas", ".symbols", ".map":
+	case ".atlas", ".map":
 		return true
 	}
 	return false
+}
+
+// The symbols file holds no code: keep it (the dyld in the cache reads local symbols from it)
+// and do not walk it.
+func patchlessCacheFile(name string) bool {
+	return filepath.Ext(name) == ".symbols"
+}
+
+// cacheMain is the cache's main file: dyld_shared_cache_arm64e, or the A20 Pro's
+// dyld_shared_cache_arm64e_x1, whose name the newer cache format uses.
+func cacheMain(dir string) string {
+	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	if err != nil {
+		return ""
+	}
+	for _, p := range all {
+		base := filepath.Base(p)
+		if strings.HasSuffix(base, ".symbols") || strings.HasSuffix(base, ".atlas") || strings.HasSuffix(base, ".map") {
+			continue
+		}
+		if strings.Contains(base, ".") && !strings.Contains(base, "_x1") {
+			continue // a subcache: dyld_shared_cache_arm64e.01
+		}
+		return base
+	}
+	return ""
 }
 
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
@@ -1446,7 +1513,10 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 		go func() {
 			defer wg.Done()
 			for p := range next {
-				err := prepareCacheFile(p, o, true)
+				var err error
+				if !patchlessCacheFile(filepath.Base(p)) {
+					err = prepareCacheFile(p, o, true)
+				}
 				mu.Lock()
 				if err != nil && failure == nil {
 					failure = fmt.Errorf("%s: %w", filepath.Base(p), err)
@@ -1580,6 +1650,19 @@ func patchCache(dir string) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
+			if len(b) >= 16 && string(b[:16]) == "dyld_v1arm64ex1\x00" {
+				maps, err := plainMappings(b)
+				if err != nil {
+					return err
+				}
+				for _, m := range maps {
+					if m.initp&4 != 0 {
+						if n := rewriteCode(b, m, Options{}, nil); n > 0 {
+							fmt.Fprintf(os.Stderr, "%s: %d x1 instruction updates\n", filepath.Base(p), n)
+						}
+					}
+				}
+			}
 			_, err := applyCodePatches(b)
 			return err
 		}); err != nil {
@@ -1609,13 +1692,16 @@ func refreshCachePatches(root string) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if cacheMain(d) != "" {
 			dir = d
 			break
 		}
 	}
 	if dir == "" {
 		return nil // no cache yet: an install prepares it with this list
+	}
+	if cacheMain(dir) == "dyld_shared_cache_arm64e_x1" {
+		version = "x1-2-" + version
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == version {
@@ -1663,7 +1749,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 		"System/Library/Caches/com.apple.dyld",
 	} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if cacheMain(d) != "" {
 			dir = d
 			break
 		}
@@ -1681,7 +1767,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	}
 	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
 		describeCores(codes))
-	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
+	at, err := imageAddresses(filepath.Join(dir, cacheMain(dir)), pacgaImages)
 	if err != nil {
 		return err
 	}
@@ -1926,7 +2012,7 @@ func refreshMacCachePatches(root string) error {
 		"System/Library/dyld",
 	} {
 		cand := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e")); err == nil {
+		if cacheMain(cand) != "" {
 			dir = cand
 			break
 		}
@@ -1982,7 +2068,9 @@ func refreshMacCachePatches(root string) error {
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
 // what other tools leave beside them (ipsw's .a2s).
-var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+// The cache's files: the A20 Pro's cache has _x1 in its name (dyld_shared_cache_arm64e_x1
+// for the main file, dyld_shared_cache_arm64e_x1.01 for a subcache).
+var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
 	if dir == "" {

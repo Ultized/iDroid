@@ -87,10 +87,13 @@ vm::Range g_corecrypto;  // code that checks its own bytes: never rewritten
 uint64_t g_pacga_sites;
 std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 
+// The cache's main file name: dyld_shared_cache_arm64e, or the A20 Pro's dyld_shared_cache_arm64e_x1.
+char g_cache_main[96] = "dyld_shared_cache_arm64e";
+
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
 const char* cache_guest_path() {
   static char p[320];
-  snprintf(p, sizeof p, "%s/dyld_shared_cache_arm64e", g_cache_dir);
+  snprintf(p, sizeof p, "%s/%s", g_cache_dir, g_cache_main);
   return p;
 }
 char g_wr_files[kMaxWrFiles][path::kMax];
@@ -304,6 +307,34 @@ bool is_cache_file(const char* name) {
   if (!dot) return true;
   return strcmp(dot, ".atlas") != 0 && strcmp(dot, ".symbols") != 0 &&
          strcmp(dot, ".map") != 0 && strcmp(dot, ".json") != 0;
+}
+
+// The cache's main file: dyld_shared_cache_arm64e, or dyld_shared_cache_arm64e_x1, the newer
+// format the A20 Pro's system ships (its header reads dyld_v1arm64ex1). Subcaches have a
+// numeric suffix: dyld_shared_cache_arm64e.01, dyld_shared_cache_arm64e_x1.01.
+bool is_main_cache_file(const char* name) {
+  static const char kBase[] = "dyld_shared_cache_arm64e";
+  if (strncmp(name, kBase, sizeof kBase - 1) != 0) return false;
+  const char* rest = name + sizeof kBase - 1;
+  if (!*rest) return true;
+  if (rest[0] != '_' || rest[1] != 'x') return false;
+  for (const char* p = rest + 2; *p; ++p)
+    if (*p < '0' || *p > '9') return false;
+  return rest[2] != 0;
+}
+
+const char* main_cache_file(const char* host_dir) {
+  static char name[96];
+  name[0] = 0;
+  DIR* d = opendir(host_dir);
+  if (!d) return name;
+  while (dirent* e = readdir(d)) {
+    if (!is_main_cache_file(e->d_name)) continue;
+    // The plain name first where there is one: it sorts before the _x1 one.
+    if (!name[0] || strcmp(e->d_name, name) < 0) snprintf(name, sizeof name, "%s", e->d_name);
+  }
+  closedir(d);
+  return name;
 }
 
 int to_host_prot(uint32_t p) {
@@ -1193,10 +1224,8 @@ const char* shared_cache_dir() {
   static const char* found = nullptr;
   if (found) return found;
   for (const char* d : kDirs) {
-    char guest[path::kMax], host[path::kMax];
-    int glen = snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
-    if (glen < 0 || static_cast<size_t>(glen) >= sizeof guest) continue;
-    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+    char host[path::kMax];
+    if (path::resolve(d, true, host) == 0 && main_cache_file(host)[0]) return found = d;
   }
   return found = kDirs[0];
 }
@@ -1216,13 +1245,16 @@ void map_shared_cache(const char* guest_dir) {
   if (path::resolve(guest_dir, true, host) != 0) fatal("cache dir %s", guest_dir);
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
+  const char* main_name = main_cache_file(host);
+  if (!main_name[0]) fatal("no shared cache in %s", host);
+  snprintf(g_cache_main, sizeof g_cache_main, "%s", main_name);
   char main_path[path::kMax];
-  int mlen = snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", host);
+  int mlen = snprintf(main_path, sizeof main_path, "%s/%s", host, main_name);
   if (mlen < 0 || static_cast<size_t>(mlen) >= sizeof main_path) fatal("cache dir %s too long", host);
   map_cache_file(main_path, true);
   if (!g_cache.base) fatal("no shared cache at %s", main_path);
   while (dirent* e = readdir(d)) {
-    if (!is_cache_file(e->d_name) || strcmp(e->d_name, "dyld_shared_cache_arm64e") == 0) continue;
+    if (!is_cache_file(e->d_name) || strcmp(e->d_name, main_name) == 0) continue;
     char p[path::kMax];
     int plen = snprintf(p, sizeof p, "%s/%s", host, e->d_name);
     if (plen < 0 || static_cast<size_t>(plen) >= sizeof p) fatal("cache path %s/%s too long", host, e->d_name);

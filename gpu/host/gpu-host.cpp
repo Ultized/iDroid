@@ -2845,23 +2845,19 @@ class Host {
       case kRgfxAccelMethodWaitCompletions: {
         if ((n_in != 1 && n_in != 2) || n_out != 1) return kIOReturnBadArgument;
         std::unique_lock<std::mutex> hold(lock_);
-        constexpr auto kPeerCheck = std::chrono::milliseconds(200);
-        auto next_check = std::chrono::steady_clock::now() + kPeerCheck;
+        // The guest's completion thread must not be held indefinitely when the device does not
+        // raise a completion (the A20 Pro's runtime leaves it unpinned; see the Duo hand-over
+        // notes). Answer after at most 100 ms on every path, so the guest's own reader can
+        // look at the rings again; a real completion still wakes the wait immediately.
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         while (c.wakes == in[0] && !c.closed) {
+          if (std::chrono::steady_clock::now() >= limit) break;
           if (peer && !peer->fallback.load(std::memory_order_acquire)) {
             if (peer->gone.load(std::memory_order_acquire)) break;
-            c.wakes_changed.wait(hold);
+            c.wakes_changed.wait_until(hold, limit);
             continue;
           }
-          c.wakes_changed.wait_until(hold, next_check);
-          if (c.wakes != in[0] || c.closed) break;
-          if (std::chrono::steady_clock::now() >= next_check) {
-            hold.unlock();
-            const bool is_gone = peer_gone(fd);
-            hold.lock();
-            next_check = std::chrono::steady_clock::now() + kPeerCheck;
-            if (is_gone) break;
-          }
+          c.wakes_changed.wait_until(hold, limit);
         }
         out[0] = c.wakes;
         if (c.closed) return kIOReturnNotOpen;

@@ -502,6 +502,10 @@ func TestBacklightControl(t *testing.T) {
 	if d := find(buildRegistry(tree("iPhone14,7", false), false)); d == nil {
 		t.Error("phone: missing virtual brightness control")
 	}
+	duo := tree("iPhone19,4", false)
+	if find(buildRegistry(duo, false)) != nil || stampFor(duo) == registryVersion {
+		t.Error("Duo must refresh its registry without the single-panel backlight")
+	}
 	if d := find(buildRegistry(tree("Watch6,1", false), false)); d != nil {
 		t.Error("watch: unexpected brightness control")
 	}

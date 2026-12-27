@@ -682,7 +682,10 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		clampBacklightEDRHeadroom(&node.props)
 		// On the OLED phone the same interface is a virtual control, not a claim
 		// about the physical panel. Without it CoreBrightness ignores slider changes.
-		if lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") {
+		// The Duo uses per-panel brightness values. Publishing our single
+		// virtual backlight makes CoreBrightness send floatValue to an array
+		// and terminates backboardd before the first interactive frame.
+		if lcd(dt) || (strings.HasPrefix(cstr(m), "iPhone") && cstr(m) != "iPhone19,4") {
 			node.children = append(node.children, backlightService(node, id))
 		}
 	}
@@ -1117,6 +1120,8 @@ func stampFor(dt *dtNode) string {
 		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
+	} else if cstr(m) == "iPhone19,4" {
+		return "duo-1\n"
 	} else if cstr(m) == "HomeAccessory17,1" {
 		return "homeview-3\n"
 	} else if cstr(m) == "AppleTV14,1" {

@@ -16,6 +16,20 @@ import (
 	"testing"
 )
 
+func TestPlainX1(t *testing.T) {
+	for w, want := range map[uint32]uint32{
+		0x55200000: insnRet, 0xd65f0fe4: insnRet, 0xf3a00001: insnNop,
+		0xdac18001: insnNop, 0xdac1ffee: insnNop, 0xdac20000: 0,
+		0x9b620c20: 0x9b020c20, 0x9b628c20: 0x9b028c20,
+		0x9a022020: 0x8b020020, 0xda023c20: 0xcb021c20,
+		0x9a020020: 0, 0xd503201f: 0, 0xd65f03c0: 0,
+	} {
+		if got := plainX1(w); got != want || plainX1(got) != 0 {
+			t.Errorf("%08x: got %08x, want %08x (stable)", w, got, want)
+		}
+	}
+}
+
 // Encodings from the assembler (clang -arch arm64e).
 var pauthCases = []struct {
 	name     string

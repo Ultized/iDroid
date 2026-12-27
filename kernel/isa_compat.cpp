@@ -23,6 +23,7 @@
 #include "log.h"
 #include "pacga.h"
 #include "plain_forms.h"
+#include "slice_ops.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -31,6 +32,7 @@ namespace idroid::isa_compat {
 namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_rcpc2, g_sha3, g_sha512, g_dit, g_sb, g_frintts;
+static uint64_t g_last_detail = 0;
 std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 bool g_soft_pacga = false;
@@ -153,7 +155,9 @@ plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {
-  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+  // No host processor runs the A20 Pro's arm64e-v8.7 instructions yet: rewrite them wherever
+  // the page is ours, and emulate them where it is not.
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed), true};
 }
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
@@ -502,6 +506,207 @@ bool emulate(ucontext_t* uc) {
   }
   if (g_frintts && (insn & 0xffbe7c00u) == 0x1e284000u)  // FRINT{32,64}{Z,X} Sd/Dd
     return frintts(m, insn);
+  // The arm64e-v8.7 instructions of the A20 Pro's binaries (iOS 27 and later): the new
+  // return, in two encodings, and the M and Z variants of the pointer authentication family
+  // (FEAT_PAuth3: PACMGA, AUTMGA, PACM, AUTM and their zero-modifier forms). No processor
+  // runs them yet: a host with the address and generic PAuth has all the flags below set,
+  // and would otherwise emulate nothing at all. Their plain form is written over the page
+  // they are in, so that the trap comes once for the page and not once for the instruction:
+  // the new return is in the end of every function, the authentication family in its start.
+  // The plain form of the instruction, if there is one. The page it is in is
+  // rewritten when that is possible, so that the trap comes once for the page and not
+  // once for the instruction. When it is not possible (an image of the guest's own, whose
+  // sections the kernel does not know), the instruction is done in software here.
+  {
+    const uint32_t plain = plain_forms::plain_form(insn, lacks());
+    if (plain) {
+      if (rewrite_page(m.pc)) return true;
+      // A plain form that does nothing means the instruction does nothing either (the
+      // pointer authentication family, the tagging family, the insert-random-tag): it can
+      // be stepped over, and it is the same thing the rewriting does.
+      if (plain == 0xd503201fu) {
+        m.pc += 4;
+        return true;
+      }
+      // The return in its register form (the compiler's own names: RETAASPPCR and
+      // RETABSPPCR) is a return to the link register, as the one with the PC relative
+      // distance is: the register in the instruction is only the second modifier of the
+      // authentication, not the place to jump to.
+      if (plain == 0xd65f03c0u &&
+          ((insn & 0xffffffe0u) == 0xd65f0be0u || (insn & 0xffffffe0u) == 0xd65f0fe0u)) {
+        m.pc = m.regs[30];
+        return true;
+      }
+    }
+  }
+  {
+    const uint32_t pac = insn & 0xffffe000u;
+    // The pointer authentication of the slice in its two forms: the M and Z variants of
+    // FEAT_PAuth3 (PAuth3), and the ordinary PACIA, PACDA, AUTIA, AUTDA and their
+    // brothers. All of them are no-ops here: the keys of the guest are off.
+    if ((pac >= 0xdac18000u && pac <= 0xdac1f000u) ||
+        (pac >= 0xdac10000u && pac <= 0xdac17fffu)) {
+      m.pc += 4;
+      return true;
+    }
+    const uint32_t top = insn & 0xfff00000u;
+    if (top >= 0x55200000u && top <= 0x5527ffffu) {
+      // The return of the slice (the compiler's own name for it is "retabsppc"): the
+      // distance in bits 15:5 is the PC the authentication is bound to (the entry of the
+      // function), not a place to jump to, so the plain form is an ordinary return to the
+      // link register (plain_forms.h). Writing it as a branch made the guest jump back
+      // to the entry of the function it was in, for ever.
+      m.pc = m.regs[30];
+      return true;
+    }
+    if (top >= 0xf3a00000u && top <= 0xf3a2ffffu) {
+      // The authentication of the slice ("autibsppc"): it changes no control flow, it
+      // only checks the pointer in the link register against a key made of the stack
+      // pointer and the entry of the function. The guest's keys are off, so there is
+      // nothing to check.
+      m.pc += 4;
+      return true;
+    }
+
+    if ((insn & 0xffe00000u) == 0xda000000u || (insn & 0xffe00000u) == 0x5a000000u) {
+      // The subtract with a shift, in the encoding of the slice: the opcode is the shift plus eight.
+      const uint32_t op = (insn >> 10) & 0x3fu;
+      if (op >= 8 && op <= 15) {
+        const unsigned rm = (insn >> 16) & 31;
+        const unsigned rn = (insn >> 5) & 31;
+        const unsigned rd = insn & 31;
+        const unsigned shift = op - 8;
+        const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
+        const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
+        const uint64_t diff = insn & 0x80000000u ? a - (b << shift)
+                                                : static_cast<uint32_t>(a) - (static_cast<uint32_t>(b) << shift);
+        if (rd != 31) m.regs[rd] = diff;
+        m.pc += 4;
+        return true;
+      }
+    }
+    if ((insn & 0xffe00000u) == 0x9b600000u || (insn & 0xffe00000u) == 0x1b600000u) {
+      // The multiply and add, in the encoding of the slice: the addend's register is
+      // in bits 14:10 and bit 15 says whether the product is subtracted from it.
+      const unsigned rm = (insn >> 16) & 31;
+      const unsigned rn = (insn >> 5) & 31;
+      const unsigned rd = insn & 31;
+      const unsigned addend = (insn >> 10) & 31;
+      const bool sub = (insn & 0x8000u) != 0;
+      const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
+      const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
+      const uint64_t c = addend == 31 ? m.sp : m.regs[addend];
+      uint64_t sum;
+      if (insn & 0x80000000u)
+        sum = sub ? c - a * b : a * b + c;
+      else
+        sum = sub ? static_cast<uint32_t>(c) - static_cast<uint32_t>(a) * static_cast<uint32_t>(b)
+                  : static_cast<uint32_t>(a) * static_cast<uint32_t>(b) + static_cast<uint32_t>(c);
+      if (rd != 31) m.regs[rd] = sum;
+      m.pc += 4;
+      return true;
+    }
+    if (slice_ops::is_cssc(insn)) {
+      // The one-source instructions of the slice that no processor of the host runs
+      // (FEAT_CSSC, of Armv8.7-A): ctz (op 6), cnt (op 7) and abs (op 8), in the 32-bit
+      // space (0x5ac0) and in the 64-bit one (0xdac0). The rest of that space (rbit,
+      // rev16, rev32, rev, clz, cls) is of the base A64 and the host runs it as it is.
+      // ctz counts the trailing zero bits of its source, cnt the bits that are set, and
+      // abs takes the absolute value of it; the 32-bit ones write a 32-bit result.
+      const uint32_t op = slice_ops::opcode(insn);
+      const unsigned rn = slice_ops::source(insn);
+      const unsigned rd = slice_ops::result(insn);
+      const uint64_t src = rn == 31 ? 0 : m.regs[rn];
+      uint64_t value;
+      if (slice_ops::space(insn) >= slice_ops::kSpace64) {
+        if (op == 6) value = slice_ops::ctz64(src);
+        else if (op == 7) value = slice_ops::cnt64(src);
+        else value = slice_ops::abs64(src);
+      } else {
+        const uint32_t x = static_cast<uint32_t>(src);
+        if (op == 6) value = slice_ops::ctz32(x);
+        else if (op == 7) value = slice_ops::cnt32(x);
+        else value = slice_ops::abs32(x);
+      }
+      if (rd != 31) m.regs[rd] = value;
+      g_last_detail = value;
+      m.pc += 4;
+      return true;
+    }
+    if ((insn & 0xffe00000u) == 0x9ac00000u || (insn & 0xffe00000u) == 0x1ac00000u) {
+      // The compare and select, in the encoding of the slice: the opcode says which of the
+      // four kinds it is, and the register takes the greater or the smaller of the two.
+      // These are the minimum and the maximum of FEAT_CSSC, and they produce the value and
+      // nothing else: they do not write the flags (Armv8.7-A: "the CSSC instructions do not
+      // mutate flags"), so the flags of the compare that came before stay as they are. The
+      // compiler emits them exactly where those flags have to survive, and the kernel that
+      // does them in software must not disturb them either.
+      const uint32_t op = (insn >> 10) & 0x3fu;
+      if (op >= 24 && op <= 27) {
+        const unsigned rm = (insn >> 16) & 31;
+        const unsigned rn = (insn >> 5) & 31;
+        const unsigned rd = insn & 31;
+        const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
+        const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
+        const uint64_t result = slice_ops::cssc_minmax(op, a, b, (insn & 0x80000000u) != 0);
+        if (rd != 31) m.regs[rd] = result;
+        g_last_detail = result;
+        m.pc += 4;
+        return true;
+      }
+    }
+    if ((insn & 0xffe00000u) == 0x9a000000u || (insn & 0xffe00000u) == 0x1a000000u) {
+      // The add with a shift, in the encoding of the slice: the opcode is the shift plus eight.
+      const uint32_t op = (insn >> 10) & 0x3fu;
+      if (op >= 8 && op <= 15) {
+        const unsigned rm = (insn >> 16) & 31;
+        const unsigned rn = (insn >> 5) & 31;
+        const unsigned rd = insn & 31;
+        const unsigned shift = op - 8;
+        const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
+        const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
+        uint64_t sum;
+        if (insn & 0x80000000u) {
+          sum = a + (b << shift);
+        } else {
+          sum = static_cast<uint32_t>(a) + (static_cast<uint32_t>(b) << shift);
+        }
+        if (rd != 31) m.regs[rd] = sum;
+        m.pc += 4;
+        return true;
+      }
+    }
+    if ((insn & 0xfff00000u) == 0x11c00000u || (insn & 0xfff00000u) == 0x91c00000u) {
+      // The select with an immediate: what the compiler of the A20 Pro emits in place of a
+      // compare, a move of the immediate and a conditional select. It is the same minimum
+      // and the same maximum of FEAT_CSSC, and like them it does not write the flags. The
+      // bits 20:18 say which of the four kinds it is (the same four in the same order),
+      // the immediate is in bits 17:10 (eight bits; signed for the two signed kinds) and
+      // the bit 31 of the instruction says whether the compare is of the whole register.
+      const unsigned rn = (insn >> 5) & 31;
+      const unsigned rd = insn & 31;
+      const uint64_t value = rn == 31 ? m.sp : m.regs[rn];
+      const uint64_t result = slice_ops::cssc_minmax_imm(insn, value);
+      if (rd != 31) m.regs[rd] = result;
+      g_last_detail = result;
+      m.pc += 4;
+      return true;
+    }
+  }
+  // The MTE instructions (FEAT_MTE): the guest's memory carries no tags here, and a host
+  // without MTE would die of them (SIGILL) instead of doing them. The tags are the
+  // guest's own (like its address keys, which are off as well), so the instructions that
+  // read or write them are no-ops. Their encodings come from the compiler:
+  // stg x3,[x4] = 0xd9200883, ldg x5,[x6] = 0xd96000c5, stzg = 0xd960096a, stz2g = 0xd9e009ac.
+  if ((insn & 0xff000000u) == 0xd9000000u) {
+    m.pc += 4;
+    return true;
+  }
+  // IRG (insert a random tag): irg x0,x1,x2 = 0x9ac21020, op 4 of the 0x9ac0 family.
+  if ((insn & 0xffe00000u) == 0x9ac00000u && ((insn >> 10) & 0x3fu) == 4) {
+    m.pc += 4;
+    return true;
+  }
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512) return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
