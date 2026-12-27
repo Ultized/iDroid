@@ -105,10 +105,7 @@ struct Host {
   };
   static constexpr size_t kReturnSlots = 8;
   static constexpr size_t kMaxSurfaceReturns = 32;
-  struct PendingSurfaceBlock {
-    const Client* owner;
-    uint64_t seqno, offset, bytes;
-  };
+''' + methods('  struct PendingSurfaceBlock {', '  // Under blocks_lock_. Keep the synchronous Free') + r'''
   struct SurfaceReturn {
     Client* owner;
     uint32_t context;
@@ -222,6 +219,27 @@ struct Host {
 };
 
 int main() {
+  // A delayed release must not keep the compositor from submitting a new
+  // frame out of spare space. Expiry never makes the pending range reusable.
+  {
+    auto& h = *new Host();
+    Client c;
+    const uint64_t off = kSurfaceTaken, spare = 4 * kSurfaceTaken;
+    h.pending_surface_blocks_.push_back({&c, 1, off, kSurfaceTaken});
+    auto& pending = h.pending_surface_blocks_.front();
+    pending.prefer_until = std::chrono::steady_clock::time_point::max();
+    h.free_[spare] = 2 * kSurfaceTaken;
+    uint64_t got = 0;
+    assert(!h.take_block(kSurfaceTaken, 4096, &got, &c));
+    pending.prefer_until = std::chrono::steady_clock::now();
+    assert(h.take_block(kSurfaceTaken, 4096, &got, &c) && got == spare);
+    assert(h.take_block(kSurfaceTaken, 4096, &got, &c) && got == spare + kSurfaceTaken);
+    assert(!h.take_block(kSurfaceTaken, 4096, &got, &c));
+    assert(h.pending_fit(c, 0, kSurfaceTaken, 4096, 1) == off);
+    assert(h.pending_surface_blocks_.size() == 1 && h.free_.empty());
+    delete &h;
+  }
+
   // 1. Async SurfaceBlockRelease returns immediately while BLOCK_RELEASE is blocked,
   //    pins c.calls through completion, and propagates RGFX_BLOCK_RELEASE_UNHELD.
   {

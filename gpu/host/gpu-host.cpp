@@ -1485,7 +1485,15 @@ class Host {
     // Only this caller erases its stable node, after the final wait.
     auto it = waiters_.find(seqno);
     Waiter& waiter = it->second;
-    const bool answered = wait_for_control_reply(hold, waiter.changed, waiter.done, closed, gone);
+    // A delayed release can hold up the whole surface retirement queue. Give
+    // the device a chance to drain deferred answers on each slow-path poll,
+    // outside lock_. Only the original sequence's reply can retire the block.
+    const bool release = waiter.sent_type == RGFX_CMD_BLOCK_RELEASE;
+    auto check = [&] {
+      if (release) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+      return gone();
+    };
+    const bool answered = wait_for_control_reply(hold, waiter.changed, waiter.done, closed, check);
     if (answered && reply) *reply = std::move(waiter.reply);
     waiters_.erase(it);
     return answered ? kIOReturnSuccess : kIOReturnAborted;
@@ -1822,6 +1830,10 @@ class Host {
   struct PendingSurfaceBlock {
     const Client* owner;
     uint64_t seqno, offset, bytes;
+    // The serial release worker may itself need another frame to make progress.
+    // Bound the preference for this address across allocations, not per request.
+    std::chrono::steady_clock::time_point prefer_until =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
   };
 
   // Under blocks_lock_. Keep the synchronous Free guarantee under pressure:
@@ -1933,7 +1945,8 @@ class Host {
   // the intervals. No page is actually handed out here.
   std::optional<uint64_t> pending_fit(const Client& caller, uint64_t through, uint64_t bytes,
                                       uint64_t align,
-                                      uint64_t surface_through = UINT64_MAX) const {
+                                      uint64_t surface_through = UINT64_MAX,
+                                      bool have_space = false) const {
     std::array<std::pair<uint64_t, uint64_t>, kReturnSlots + kMaxSurfaceReturns + 1> spans;
     size_t n = 0;
     auto push_span = [&](uint64_t offset, uint64_t len) {
@@ -1952,8 +1965,13 @@ class Host {
       if (block.owner != &caller || block.seqno > through) continue;
       push_span(block.offset, block.bytes);
     }
+    const auto now = have_space && !pending_surface_blocks_.empty()
+                         ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     for (const auto& block : pending_surface_blocks_) {
       if (block.owner != &caller || block.seqno > surface_through) continue;
+      // When full, still wait for useful releases even after the preference
+      // expires. With a spare, let the compositor submit its next frame.
+      if (have_space && now >= block.prefer_until) continue;
       push_span(block.offset, block.bytes);
     }
     std::sort(spans.begin(), spans.begin() + n);
@@ -2002,7 +2020,7 @@ class Host {
       // larger allocation needs. Retry after the earlier release completes,
       // before changing free_. An earlier or equally good free fit can proceed.
       if (caller && (returns_count_ || !pending_surface_blocks_.empty())) {
-        auto earlier = pending_fit(*caller, through, bytes, align, surface_through);
+        auto earlier = pending_fit(*caller, through, bytes, align, surface_through, /*have_space=*/true);
         if (earlier && *earlier < at) return false;
       }
       const uint64_t lo = it->first, len = it->second;
