@@ -153,10 +153,10 @@ index 805ac49319a055a0e363c5e8f9aacbc163080308..a11ecdc9798b60ce1d6dae37f2ee486b
              assert_eq!(texture.gpu_resource_id().index, 0, "{name}: no index");
  
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c1c862c33 100644
+index b6895e103c8f404e372da956954fce6e5ed5d841..b4b2ade975a7a26a5ff943355d37cd783667d341 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2295,11 +2295,9 @@ impl Device {
+@@ -2299,11 +2299,9 @@ impl Device {
      /// one line of it, so what the CPU writes into one stays while the GPU writes the other (the
      /// crate's README, the known gaps of memory blocks).
      ///
@@ -171,7 +171,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
      ///
      /// A texture buffer ([`TextureType::TextureBuffer`]) has no image: its answer is its texels'
      /// bytes, the width times a texel's, unrounded, at the largest of Metal's alignment of 16, the
-@@ -2309,7 +2307,7 @@ impl Device {
+@@ -2313,7 +2311,7 @@ impl Device {
      /// Err: as [`Device::new_texture`], but for the index and allocation errors, and, for a
      /// texture buffer, as [`Buffer::new_texture`], but for the index and the buffer's layout;
      /// [`Gap::HeapTexture`] for an image the device requires an allocation of its own for, or
@@ -180,7 +180,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
      pub fn heap_texture_size_and_align(
          &self,
          descriptor: &TextureDescriptor,
-@@ -2318,8 +2316,8 @@ impl Device {
+@@ -2322,8 +2320,8 @@ impl Device {
              return self.heap_texels_fit(descriptor);
          }
          let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
@@ -191,7 +191,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
      }
  
      /// The memory requirements of the device's image of `descriptor`, and whether the device
-@@ -2646,10 +2644,9 @@ impl Device {
+@@ -2650,10 +2648,9 @@ impl Device {
      /// holds the block.
      ///
      /// The heap's block is Private or Shared, as Metal's heap is: in either, the image is the
@@ -205,7 +205,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
      /// memory, as [`Device::new_texture`] makes one, and its range in the heap is left unused:
      /// it allocates, it aliases nothing in the heap, and its bytes are its own, not zeroed, as
      /// Metal's heap textures are not; its place in the heap is checked as one in the heap's
-@@ -2659,7 +2656,7 @@ impl Device {
+@@ -2663,7 +2660,7 @@ impl Device {
      /// the GPU; where it lies in the block, the block's mapping over the image holds the device's
      /// own layout, which Metal's texture states nothing of. A descriptor of `Memoryless`
      /// storage, which Metal's heap takes whatever the heap's own mode, is an image of its own in
@@ -214,7 +214,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
      /// end too: plain Metal's takes none of its heap and is made at any offset of a placement
      /// heap (the consumer's answers for it, its `heapOffset`, `isAliasable` and the heap's used
      /// size, are the crate's README's).
-@@ -2681,9 +2678,8 @@ impl Device {
+@@ -2685,9 +2682,8 @@ impl Device {
      /// ([`Device::import_host_memory`](crate::Device::import_host_memory), and on Unix
      /// `Device::import_dma_buf` and `Device::import_dma_bufs`; on a device without it, a texture in
      /// an imported block, a Shared one, is an image of its own as in any Shared heap), or an image
@@ -226,7 +226,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
      /// that leaves its block, or a texture that does not fit in the heap at `offset` or is not
      /// aligned there as the device requires ([`Device::heap_texture_size_and_align`]). A
      /// `Memoryless` descriptor's texture, an image of its own whose place is not checked, takes
-@@ -2730,9 +2726,9 @@ impl Device {
+@@ -2734,9 +2730,9 @@ impl Device {
      }
  
      /// The source of a texture placed at `offset` in `heap`: the heap's block, which the consumer
@@ -239,7 +239,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
      /// query's answers ([`Device::heap_texture_size_and_align`]) as an image in the heap's memory
      /// is against its own. A `Memoryless` descriptor's is an image of its own in any heap, at any
      /// offset, its place unchecked, as plain Metal's takes none of its heap.
-@@ -2755,18 +2751,15 @@ impl Device {
+@@ -2759,18 +2755,15 @@ impl Device {
              return Ok(Source::HeapOwn(block, heap));
          }
          let core = self.core();
@@ -266,7 +266,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
                  heap_place(heap, offset, fit, block.memory.base(), block.memory.len)?;
                  return Ok(Source::HeapOwn(block, heap));
              }
-@@ -7200,7 +7193,7 @@ enum Source<'a> {
+@@ -7270,7 +7263,7 @@ enum Source<'a> {
      Plain,
      /// A block, a heap's range of it, and the texture's offset in the heap.
      Heap(Arc<Block>, HeapRange, u64),
@@ -275,7 +275,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
      /// the image cannot share it, and a `Memoryless` descriptor's in any heap
      /// ([`Device::new_heap_texture`]).
      HeapOwn(Arc<Block>, HeapRange),
-@@ -7306,22 +7299,21 @@ fn image_info<'a, 'b: 'a>(
+@@ -7376,22 +7369,21 @@ fn image_info<'a, 'b: 'a>(
      }
  }
  
@@ -302,7 +302,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
          return Err(Error::Unsupported(Gap::HeapTexture {
              pixel_format: d.pixel_format,
          }));
-@@ -7333,6 +7325,51 @@ fn heap_fit(
+@@ -7403,6 +7395,51 @@ fn heap_fit(
      })
  }
  
@@ -354,7 +354,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
  /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
  /// requires an allocation of its own for it.
  fn image_requirements(
-@@ -7342,7 +7379,10 @@ fn image_requirements(
+@@ -7412,7 +7449,10 @@ fn image_requirements(
      plan: &Plan,
  ) -> (vk::MemoryRequirements, bool) {
      let mut list = plan.format_list();
@@ -365,7 +365,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
      let mut dedicated = vk::MemoryDedicatedRequirements::default();
      let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
      let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
-@@ -7419,40 +7459,8 @@ impl Made {
+@@ -7489,40 +7529,8 @@ impl Made {
          let mut compression =
              vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
          let mut info = image_info(d, shape, plan, &mut list);
@@ -408,7 +408,7 @@ index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..1769e7cbed6cc586348b766544c96e9c
          }
          let mut external = vk::ExternalMemoryImageCreateInfo::default();
          let planes = explicit_planes(bind);
-@@ -7553,7 +7561,8 @@ impl Made {
+@@ -7623,7 +7631,8 @@ impl Made {
          } = bind
          {
              let dedicated = dedicated.requires_dedicated_allocation != vk::FALSE;
