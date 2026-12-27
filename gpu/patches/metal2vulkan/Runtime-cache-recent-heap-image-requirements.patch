@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zhaolong Wang <39212518+Ultized@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:58:22 +0800
+Subject: [PATCH] Runtime: cache recent heap image requirements
+
+Sizing and placing a pooled texture ask the same question. Keep up to 16 successful answers per device keyed by the entire descriptor, including the memory type mask and dedicated allocation flag. Query the driver outside the lock. Still check the actual block and placement on every bind.
+
+On a Radeon 780M the median batch of 256 queries cycling five descriptors fell from 313 us to 3 us. This measures sizing only, not frame throughput.
+
+Signed-off-by: Zhaolong Wang <39212518+Ultized@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs  |  3 +
+ crates/metal2vulkan-runtime/src/texture.rs | 71 ++++++++++++++++++++++
+ 2 files changed, 74 insertions(+)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 23e45e040530da2ff4a548ecf863768db74cc83e..a8e41105785d41affd6ad3b8d53007dcc292f5cd 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -723,6 +723,8 @@ pub(crate) struct Core {
+     pub(crate) constexprs: Mutex<HashMap<(u32, [u64; 2]), Constexpr>>,
+     /// [`Device::minimum_linear_texture_alignment`]'s answers, one per pixel format asked.
+     pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
++    /// Recent immutable size and placement queries, local to this Vulkan device.
++    pub(crate) heap_images: Mutex<crate::texture::HeapImages>,
+     /// What a texture's plan asks the device, kept for its life (`crate::facts`).
+     pub(crate) facts: crate::facts::Facts,
+     /// The raw Vulkan format features, before test overrides.
+@@ -1708,6 +1710,7 @@ impl Device {
+             samplers: Mutex::new(SamplerTable::new(sampler_cap)),
+             constexprs: Mutex::new(HashMap::new()),
+             linear_alignments: Mutex::new(HashMap::new()),
++            heap_images: Mutex::default(),
+             facts: crate::facts::Facts::new(),
+             format_features_cache: Mutex::new(HashMap::new()),
+             texels,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index b4b2ade975a7a26a5ff943355d37cd783667d341..6b96682918ca294c71450e41fabb75c6f6a4f5a6 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -145,6 +145,31 @@ pub struct TextureDescriptor {
+     pub swizzle: TextureSwizzleChannels,
+ }
+ 
++/// Vulkan's requirements for an optimal heap image depend on the device and the
++/// complete descriptor. Cache successful queries only, never a binding or a block.
++/// Keep at most 16 entries even as a window is resized through many distinct sizes.
++#[derive(Default)]
++pub(crate) struct HeapImages {
++    entries: std::collections::VecDeque<(TextureDescriptor, vk::MemoryRequirements, bool)>,
++}
++
++impl HeapImages {
++    fn get(&self, d: &TextureDescriptor) -> Option<(vk::MemoryRequirements, bool)> {
++        self.entries
++            .iter()
++            .rev()
++            .find(|(key, _, _)| key == d)
++            .map(|&(_, requirements, dedicated)| (requirements, dedicated))
++    }
++
++    fn insert(&mut self, d: TextureDescriptor, requirements: vk::MemoryRequirements, dedicated: bool) {
++        if self.entries.len() == 16 {
++            self.entries.pop_front();
++        }
++        self.entries.push_back((d, requirements, dedicated));
++    }
++}
++
+ impl TextureDescriptor {
+     /// `textureDescriptorWithPixelFormat:width:height:mipmapped:NO` of `texture_type`: depth,
+     /// levels, samples and array length 1, usage `ShaderRead`, storage Shared, and each channel
+@@ -2331,6 +2356,24 @@ impl Device {
+     fn heap_image_requirements(
+         &self,
+         descriptor: &TextureDescriptor,
++    ) -> Result<(vk::MemoryRequirements, bool), Error> {
++        let cache = &self.core().heap_images;
++        if let Some(answer) = lock(cache).get(descriptor) {
++            return Ok(answer);
++        }
++        // Do not hold the lock across planning or driver calls. Another thread can
++        // fill this entry in the meantime, with the same answer.
++        let (requirements, dedicated) = self.query_heap_image(descriptor)?;
++        let mut recent = lock(cache);
++        if recent.get(descriptor).is_none() {
++            recent.insert(*descriptor, requirements, dedicated);
++        }
++        Ok((requirements, dedicated))
++    }
++
++    fn query_heap_image(
++        &self,
++        descriptor: &TextureDescriptor,
+     ) -> Result<(vk::MemoryRequirements, bool), Error> {
+         let (shape, plan, _) = self.prepare(descriptor)?;
+         plane_read(descriptor, &plan)?;
+@@ -13436,6 +13479,34 @@ mod sampled_view_tests;
+ #[path = "tests/memoryless_transient.rs"]
+ mod memoryless_transient_tests;
+ 
++#[test]
++fn heap_query_cache_keys_the_full_descriptor_and_evicts_old_sizes() {
++    let mut cache = HeapImages::default();
++    let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, 2364, 1672);
++    let requirements = vk::MemoryRequirements {
++        size: 4096,
++        alignment: 256,
++        memory_type_bits: 0x1040,
++    };
++    cache.insert(d, requirements, true);
++    let (hit, dedicated) = cache.get(&d).unwrap();
++    assert!(dedicated);
++    assert_eq!(hit.memory_type_bits, requirements.memory_type_bits);
++    let first = d;
++    d.storage_mode = StorageMode::Private;
++    assert!(cache.get(&d).is_none());
++    d = first;
++    d.usage = TextureUsage::RENDER_TARGET;
++    assert!(cache.get(&d).is_none());
++    for width in 1..=16 {
++        d.width = width;
++        cache.insert(d, requirements, false);
++    }
++    assert_eq!(cache.entries.len(), 16);
++    assert!(cache.get(&first).is_none());
++    assert!(!cache.get(&d).unwrap().1);
++}
++
+ #[cfg(test)]
+ mod explicit_in_block_tests {
+     use super::*;
