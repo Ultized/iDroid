@@ -1988,6 +1988,11 @@ bool is_protected_daemon(const char* path) {
       "/usr/libexec/idroid-anisette",
       "/usr/libexec/idroid-nacd",
       "/usr/libexec/cameracaptured",
+      // Finder's copy worker can look idle to jetsam even during a foreground
+      // transfer. Losing it aborts the copy (-8003) and leaves a placeholder.
+      // Match both the launchd program and the resolved framework executable.
+      "/System/Library/PrivateFrameworks/DesktopServicesPriv.framework/Resources/DesktopServicesHelper",
+      "/System/Library/PrivateFrameworks/DesktopServicesPriv.framework/Versions/A/Resources/DesktopServicesHelper",
   };
   const std::string_view p(path);
   for (std::string_view prot : kProtectedPaths)

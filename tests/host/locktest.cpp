@@ -542,7 +542,11 @@ int main() {
   }
 
   // 6. Core macOS and iOS daemons are protected from memory-pressure shedding.
+  constexpr const char* copy_helper =
+      "/System/Library/PrivateFrameworks/DesktopServicesPriv.framework/Versions/A/Resources/DesktopServicesHelper";
   const char* must_protect[] = {
+      copy_helper,
+      "/System/Library/PrivateFrameworks/DesktopServicesPriv.framework/Resources/DesktopServicesHelper",
       "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",
       "/usr/libexec/hidd",
       "/usr/libexec/opendirectoryd",
@@ -569,6 +573,7 @@ int main() {
       nullptr,
       "",
       "/usr/libexec/some_noncore_helper",
+      "/usr/libexec/DesktopServicesHelper",
       "/System/Library/PrivateFrameworks/Foo.framework/XPCServices/bar",
   };
   for (const char* p : may_shed) {
@@ -795,6 +800,11 @@ int main() {
         D idle_d{};
         idle_d.track(D::kTracked | D::kIdleExit | D::kLaunching, 10 * kSec);
         idle_d.clear(D::kLaunching);
+        if (proc::is_early_shed_idle_daemon(copy_helper, idle_d, now) ||
+            proc::shed_tier(copy_helper, 1, small) != -1) {
+          printf("Finder copy helper eligible for pressure shedding: FAILED\n");
+          failures++;
+        }
         if (proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", untracked, now) ||
             proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", launching, now) ||
             proc::is_early_shed_idle_daemon("/usr/libexec/duetexpertd", recent, now) ||
