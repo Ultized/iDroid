@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <algorithm>
 #include <vector>
 
 #include "bluetooth.h"
@@ -278,10 +279,22 @@ const Entry kEntries[] = {
         swap.avail = static_cast<uint64_t>(si.freeswap) * si.mem_unit;
         swap.used = swap.total >= swap.avail ? swap.total - swap.avail : 0;
       }
+      // The guest has no swap of its own; its pages live in Android's ZRAM/swap. Report the
+      // swap held by iDroid's own guest processes, against the host swap capacity, instead of
+      // presenting the whole phone's swap use as the guest's.
+      const uint64_t guest_swap = proc::guest_memory_totals().swap;
+      if (guest_swap > swap.total) swap.total = guest_swap;
+      swap.used = guest_swap;
+      swap.avail = swap.total - swap.used;
       swap.page_size = 16384;
       return Value{T::kOpaque, nullptr, 0, &swap, sizeof swap};
     }},
-    {"vm.page_free_count", {0}, [] { return i32(100000); }},
+    {"vm.page_free_count", {0}, [] {
+      struct sysinfo si{};
+      if (sysinfo(&si) != 0) return i32(0);
+      const uint64_t bytes = static_cast<uint64_t>(si.freeram) * si.mem_unit;
+      return i32(static_cast<int32_t>(std::min<uint64_t>(bytes / 16384ull, 0x7fffffffull)));
+    }},
     {"vm.vm_page_free_target", {0}, [] { return i32(4000); }},
     {"vm.shared_region_pager_reclaimed", {0}, [] { return i32(0); }},
     {"vm.malloc_ranges", {0}, [] { return str("0x400000000:0x500000000 0x780000000:0xfc0000000"); }},

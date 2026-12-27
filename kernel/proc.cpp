@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -2166,11 +2167,17 @@ SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_
     }
   }
 
-  // Require either tight host MemAvailable (< 22%) or bloated guest process count (> 140 in
+  // Require either tight host MemAvailable or bloated guest process count (> 140 in
   // foreground, > 110 in background) before shedding idle daemons on system-wide swap alone,
   // so another Android app's zram usage never triggers daemon shedding during a clean iOS boot.
+  // macOS has no suspended-app LRU to trim (the non-Mac block above does not apply) and its
+  // desktop workload drives swap earlier; begin shedding idle, restartable daemons at a lower
+  // swap level there (>= 30% swap and < 25% available) so they are reclaimed before the host
+  // reaches the more severe thresholds. iOS keeps its original 45% / 22% gate.
+  const long daemon_swap_pct = is_mac ? 30 : 45;
+  const long daemon_avail_pct = is_mac ? 25 : 22;
   const bool fg_daemon_pressure =
-      swap_used_pct >= 45 && (pct < 22 || (pct < 28 && live_procs > 140));
+      swap_used_pct >= daemon_swap_pct && (pct < daemon_avail_pct || (pct < 28 && live_procs > 140));
   const bool bg_daemon_pressure =
       hidden_long && swap_used_pct >= 25 && pct < 35 && (live_procs == 0 || live_procs > 110);
   if (fg_daemon_pressure || bg_daemon_pressure) {
@@ -4417,6 +4424,48 @@ bool memory(int host_pid, Memory& out, bool want_vsize) {
     out.size = gv ? gv : out.resident;
   }
   return true;
+}
+
+GuestMemoryTotals guest_memory_totals() {
+  static std::mutex mu;
+  static uint64_t last_ms = 0;
+  static GuestMemoryTotals cached{};
+  if (!g) return {};
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+  const uint64_t now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ull + ts.tv_nsec / 1000000ull;
+  std::lock_guard<std::mutex> hold(mu);
+  if (last_ms && now_ms >= last_ms && now_ms - last_ms < 1000) return cached;
+  GuestMemoryTotals t{};
+  int32_t pids[kMaxProcs];
+  const int n = host_pids(pids, kMaxProcs);
+  for (int i = 0; i < n; ++i) {
+    Memory m{};
+    if (!memory(pids[i], m)) continue;
+    t.resident += m.resident;
+    t.anon += m.anon;
+    t.file += m.file;
+    // VmSwap counts a shared swapped page in every process that maps it. Use the
+    // proportional SwapPss from smaps_rollup so summed guest swap does not exceed the host's
+    // ZRAM contents; fall back to VmSwap where smaps_rollup is unavailable.
+    uint64_t swap = m.swap;
+    char spath[64], line[128];
+    path::format_proc_pid(spath, sizeof spath, pids[i], "/smaps_rollup");
+    if (FILE* f = fopen(spath, "re")) {
+      while (fgets(line, sizeof line, f)) {
+        unsigned long long kb = 0;
+        if (sscanf(line, "SwapPss: %llu", &kb) == 1) {
+          swap = static_cast<uint64_t>(kb) * 1024ull;
+          break;
+        }
+      }
+      fclose(f);
+    }
+    t.swap += swap;
+  }
+  cached = t;
+  last_ms = now_ms;
+  return t;
 }
 
 void set_cwd(const char* guest_cwd) {

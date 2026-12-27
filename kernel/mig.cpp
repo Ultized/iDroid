@@ -572,6 +572,17 @@ uint32_t vm_stats(int32_t* out, uint32_t cap, bool* have_occupancy = nullptr) {
     fclose(f);
   }
   if (have_occupancy) *have_occupancy = occupancy == 7;
+  // macOS's VM compressor is not present in the guest: its anonymous pages are Linux pages
+  // managed by Android, which compresses/swaps them through ZRAM. Report the pages of iDroid's
+  // own guest processes that are currently in that swap as the guest's compressed pages, and as
+  // compressor-stored pages currently in swap (vm_statistics64 rev2's swapped_count), rather than
+  // leaving Activity Monitor's "Compressed" at a permanent zero. This is a proxy for host ZRAM,
+  // not an in-guest compressor; host-wide used swap is not attributed here.
+  const auto guest_mem = proc::guest_memory_totals();
+  const uint64_t guest_swap_pages = guest_mem.swap / 16384ull;
+  v[32] = static_cast<uint32_t>(std::min<uint64_t>(guest_swap_pages, 0xffffffffull));
+  v[38] = static_cast<uint32_t>(guest_swap_pages & 0xffffffffull);
+  v[39] = static_cast<uint32_t>(guest_swap_pages >> 32);
   uint32_t n = cap < 40 ? cap : 40;
   memcpy(out, v, n * 4);
   return n;

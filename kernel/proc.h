@@ -493,6 +493,13 @@ struct Memory {
   uint64_t size, resident, peak, anon, file, swap, locked, csw;
   uint64_t footprint() const { return anon + swap; }
 };
+// Sum of the guest processes' host-side memory counters (VmRSS/VmSwap-derived), cached briefly.
+// The counters are per-process and can double count shared pages; they are diagnostics, not a
+// replacement for the host's own accounting.
+struct GuestMemoryTotals {
+  uint64_t resident, anon, file, swap;
+};
+GuestMemoryTotals guest_memory_totals();
 // Sum of non-PROT_NONE mappings within the guest address range (excludes ikernel's reservation).
 uint64_t guest_vsize(int host_pid);
 bool memory(int host_pid, Memory& out, bool want_vsize = false);
