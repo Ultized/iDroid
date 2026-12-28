@@ -21,6 +21,8 @@ import java.nio.ByteOrder;
 final class PanelLink {
     static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
+    static final int FOLD_READY = 0x50464449;  // 'IDFP'
+    static final int FOLD_IMAGE = 0x53464449;  // 'IDFS'
     private static final int TOUCH = 0x43544449;  // 'IDTC'
     private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
@@ -76,6 +78,8 @@ final class PanelLink {
         boolean onFrame(int width, int height, ByteBuffer pixels);
         /** Power and maximum refresh rate from the same display notification. */
         void onPower(PanelLink source, boolean on, int hz);
+        default void onFoldReady(PanelLink source, int surface) {}
+        default void onFoldImage(PanelLink source, int request, int width, int height, ByteBuffer rgba) {}
         void onBrightness(PanelLink source, int percent);
         void onConnection(PanelLink source, int connection); // zero when disconnected
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
@@ -89,6 +93,7 @@ final class PanelLink {
     private final android.content.Context context;
     private MotionSensors sensors;
     private volatile int displayQuarterTurns;
+    private int foldSurface, foldRotation;  // Together, also replayed on panel reconnect.
     private final PanelOutbox outbox = new PanelOutbox();
     private final PanelOutput outgoing = outbox.input;
     private long macTextUntil;
@@ -193,6 +198,18 @@ final class PanelLink {
                 .putInt(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y);
     }
 
+    synchronized void requestFoldImage(int request) {
+        if (running && socket != null && foldSurface != 0)
+            packet(FOLD_IMAGE).putInt(request).putInt(0).putInt(0).putInt(0);
+    }
+
+    synchronized void setFoldDisplay(int surface, int quarterTurns) {
+        if (surface == 0 || (surface == foldSurface && quarterTurns == foldRotation)) return;
+        foldSurface = surface;
+        foldRotation = quarterTurns;
+        sensor(0, PanelOutbox.FOLD, surface, quarterTurns, 0);
+    }
+
     /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
     void setDisplayQuarterTurns(int quarterTurns) {
         displayQuarterTurns = quarterTurns & 3;
@@ -207,7 +224,10 @@ final class PanelLink {
     }
 
     void resyncOrientation(Runnable afterDispatch) {
-        MotionSensors ms = sensors;
+        // Duo replays its latest complete pose on connection. A synthetic
+        // portrait pulse here would compete with the first real turn.
+        MotionSensors ms;
+        synchronized (this) { ms = foldSurface == 0 ? sensors : null; }
         if (ms != null) {
             ms.resyncOrientation(afterDispatch);
         } else if (afterDispatch != null) {
@@ -471,6 +491,7 @@ final class PanelLink {
                     if (DisplayLink.LOADED) packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0);
                     packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0);
                     packet(COLOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0);
+                    if (foldSurface != 0) sensor(0, PanelOutbox.FOLD, foldSurface, foldRotation, 0);
                 }
                 sendRinger();
                 sensors.seedHostOrientation();
@@ -499,6 +520,14 @@ final class PanelLink {
                             percent = level;
                             listener.onBrightness(this, level);
                         }
+                    } else if (magic == FOLD_READY) {
+                        if (a == 1 || a == 2) listener.onFoldReady(this, a);
+                    } else if (magic == FOLD_IMAGE) {
+                        if (a == 0 && b == 0) continue;
+                        if (a <= 0 || b <= 0 || a > 960 || b > 960) throw new IOException("Invalid fold image");
+                        byte[] rgba = new byte[a * b * 4];
+                        in.readFully(rgba);
+                        if (running) listener.onFoldImage(this, c, a, b, ByteBuffer.wrap(rgba));
                     } else if (magic == KEYBOARD_LEDS) {
                         keyboard.leds(a, b);
                     } else if (magic == GAMEPAD_LIGHTS) {

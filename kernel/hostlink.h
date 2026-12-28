@@ -24,6 +24,10 @@
 //     (0: unavailable, otherwise 1..65537. Off: the screen is dark
 //     whatever the last frame was; the rate, in Hz, is how often iOS draws at most, which
 //     is what the client's screen should refresh at: 0 from a server that does not say);
+//   a fold handoff: u32 'IDFP', u32 surface (1 cover, 2 inner), u32 sequence, u32 0.
+//   a fold image: u32 'IDFS', u32 width, height, request ID, then width*height RGBA pixels
+//      (0 by 0 if unavailable). Request with 'IDFS', a nonzero ID and three zero words.
+//     The next scanout belongs to this panel, even on a fixed-size GPU link;
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
 //     4 device motion, 5 orientation, 6 ambient light, 7 compass device motion,
 //     8 location: 0 off, 1 balanced, 2 high accuracy), u32 microseconds
@@ -165,8 +169,9 @@ enum Sensor : int {
   kAmbientLight = 6,
   kCompassMotion = 7,
   kLocation = 8,
+  kFold = 9,  // On change, no IDSR: surface (cover 1, inner 2), CCW quarter turns, 0.
 };
-inline constexpr int kSensors = 8;
+inline constexpr int kSensors = 9;
 
 inline constexpr unsigned kKeyboards = 8;
 inline constexpr unsigned kMice = 8;
@@ -256,6 +261,7 @@ void init();
 
 // The panel is switched on or off (it starts on).
 void power(bool on);
+void fold_ready(unsigned surface);
 // CoreBrightness's 16.16 slider (DisplayBrightnessSliderPosition). Guest IOKit runs in
 // forked children; the value is published in shm. The panel listener (often also a guest)
 // copies it into process-local state for IDPW.

@@ -83,14 +83,16 @@ public class MainActivity extends Activity {
         }
     };
 
-    private static int displayRotationState(android.view.Display d) {
+    private int displayRotationState(android.view.Display d) {
         if (d == null) return -1;
         int rot = d.getRotation() & 3;
         android.view.Display.Mode mode = d.getMode();
         int natLand = (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0)
                 ? (mode.getPhysicalWidth() > mode.getPhysicalHeight() ? 1 : 0)
                 : 2;
-        return (rot << 2) | natLand;
+        // The two built-in panels can have the same rotation and natural orientation.
+        int surface = panel != null && panel.duo ? Device.duoSurface(d) : 0;
+        return (surface << 4) | (rot << 2) | natLand;
     }
 
     @android.annotation.TargetApi(36)
@@ -475,13 +477,6 @@ public class MainActivity extends Activity {
         } else if (watch) {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         } else {
-            if (device == Device.DUO) {
-                // SpringBoard animates the turn inside the panel. Switch the window
-                // directly so Android doesn't rotate a snapshot of the old layout first.
-                WindowManager.LayoutParams attrs = getWindow().getAttributes();
-                attrs.rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT;
-                getWindow().setAttributes(attrs);
-            }
             orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
                     () -> panel != null && panel.orientationSettled(),
                     () -> { if (panel != null) panel.resyncOrientation(); });
@@ -993,6 +988,7 @@ public class MainActivity extends Activity {
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
         root.setBackgroundColor(0xff000000);
         root.addView(panel);
+        if (panel.duo && Build.VERSION.SDK_INT >= 33) root.addView(panel.foldOverlay());
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             float density = getResources().getDisplayMetrics().density;
             android.graphics.Insets nav = keepsNavigationBar()

@@ -259,6 +259,7 @@ void player_light(unsigned, uint32_t, uint32_t) {}
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
+void fold_ready(unsigned) {}
 void brightness(uint32_t) {}
 void color_matrix(const float[9]) {}
 static uint32_t g_sensor_rates[hostlink::kSensors + 1] = {};
@@ -3284,7 +3285,7 @@ int main() {
     int status = 0;
     expect("native island without override", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
 
-    // A foldable's two device-tree panels share one virtual framebuffer.
+    // A legacy root exposes a single framebuffer for its two device-tree panels.
     // Keep its native shape even when the ordinary island table is nearer.
     const std::string cover = "11111111-1111-4111-8111-111111111111";
     const std::string inner = "22222222-2222-4222-8222-222222222222";
@@ -3299,22 +3300,23 @@ int main() {
     std::string dual("\xd3\x00\x00\x00", 4);
     encode(fold, true, dual);
     if (!write_registry(dual)) return 2;
+    auto check_prop = [](const char* name, const char* key, const std::string& want) {
+      std::string match, req, reply;
+      putCStr(match, (std::string("<dict><key>IONameMatch</key><string>") + name + "</string></dict>").c_str());
+      const uint64_t n = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+      putCStr(req, key);
+      put32(req, 64);
+      expect(key, ask(2812, static_cast<uint32_t>(n), req, &reply), 0);
+      expect(key, reply.size() >= 4 + want.size() && u32At(reply, 0) == want.size() &&
+                      reply.substr(4, want.size()) == want, 1);
+      return n;
+    };
     for (bool folded : {true, false}) {
       fflush(stdout);
       child = fork();
       if (child == 0) {
         g_test_identity.panel_width = 1878;
         iokit::g_panel_width = folded ? 1398 : 1878;
-        auto check_prop = [](const char* name, const char* key, const std::string& want) {
-          std::string match, req, reply;
-          putCStr(match, (std::string("<dict><key>IONameMatch</key><string>") + name + "</string></dict>").c_str());
-          const uint64_t n = ask_port(2873, mig::Kobj::kIoMain, 0, match);
-          putCStr(req, key);
-          put32(req, 64);
-          expect(key, ask(2812, static_cast<uint32_t>(n), req, &reply), 0);
-          expect(key, reply.size() >= 4 + want.size() && u32At(reply, 0) == want.size() &&
-                          reply.substr(4, want.size()) == want, 1);
-        };
         const std::string uuid = (folded ? cover : inner) + '\0';
         check_prop("disp0", "IOMFBUUID", uuid);
         check_prop("touchscreen", "displayUUID", uuid);
@@ -3325,6 +3327,91 @@ int main() {
       expect(folded ? "cover panel" : "inner panel",
              child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
     }
+    Val second = fb;
+    for (auto& [key, value] : second.dict) {
+      if (key == "name") value = Val("dispsec");
+      if (key == "id") value = Val(44);
+    }
+    for (auto& [key, value] : fold.dict)
+      if (key == "children") value = Val::arrOf({product, hid_node("touchscreen", 4, 0xd, 4),
+                                                 hid_node("touchscreen-inner", 45, 0xd, 4), fb, second});
+    std::string pair("\xd3\x00\x00\x00", 4);
+    encode(fold, true, pair);
+    if (!write_registry(pair)) return 2;
+    const std::string usr = std::string(root) + "/usr", libexec = usr + "/libexec";
+    const std::string helper = libexec + "/idroid-duo.dylib", stamp = std::string(dir) + "/registry.version";
+    if (mkdir(usr.c_str(), 0700) || mkdir(libexec.c_str(), 0700)) return 2;
+    FILE* stub = fopen(helper.c_str(), "w");
+    if (!stub || fclose(stub)) return 2;
+    FILE* version = fopen(stamp.c_str(), "w");
+    if (!version || fputs("duo-4\n", version) < 0 || fclose(version)) return 2;
+    fflush(stdout);
+    child = fork();
+    if (child == 0) {
+      using Input = hostlink::Input;
+      snprintf(g_test_identity.machine, sizeof g_test_identity.machine, "iPhone19,4");
+      g_test_identity.panel_width = 1878;
+      g_test_identity.panel_height = 2670;
+      g_test_identity.panel_ppi = 430;
+      iokit::g_panel_width = 1398;
+      iokit::init_panel_power();
+      expect("Duo panel channel", iokit::dual_panel(), 1);
+      auto display = [&](const char* name, const std::string& uuid, int width, int height) {
+        const auto node = check_prop(name, "IOMFBUUID", uuid + '\0');
+        auto opened = hid_request(2862, mig::Kobj::kIoObject, node, 0);
+        uint64_t conn = 0;
+        if (opened.ports.empty() || ipc::kobject_of(opened.ports[0], &conn) == mig::Kobj::kNone) return false;
+        auto r = call_method(conn, 8, {}, nullptr, 0, 0, 2);
+        std::string want;
+        put32(want, 0); put32(want, 2);
+        put64(want, width); put64(want, height); put64(want, 0);
+        return !r.ret && std::string(r.payload.begin(), r.payload.end()) == want;
+      };
+      expect("Duo cover geometry", display("disp0", cover, 1398, 2034), 1);
+      expect("Duo inner geometry", display("dispsec", inner, 1878, 2670), 1);
+      auto digitizer = [&](const char* name, const std::string& uuid) {
+        uint64_t conn;
+        auto q = open_hid_queue(check_prop(name, "displayUUID", uuid + '\0'), conn);
+        return q && !hid_request(2818, mig::Kobj::kIoConnect, conn).ret ? q : nullptr;
+      };
+      auto outside = digitizer("touchscreen", cover);
+      auto inside = digitizer("touchscreen-inner", inner);
+      int fd = iokit::open_duo_panel();
+      if (!outside || !inside || !hostlink::deliver_input || fd < 0) { fflush(stdout); _exit(1); }
+      uint32_t pose = 0;
+      auto receive = [&] { return read(fd, &pose, sizeof pose) == sizeof pose ? pose : 0; };
+      auto fold_to = [](float surface, float q) {
+        hostlink::deliver_input({.kind = Input::kSensor, .a = hostlink::kFold, .x = surface, .y = q});
+      };
+      auto down = [] {
+        hostlink::deliver_input({.kind = Input::kTouch, .source = 1, .a = 0, .b = 0, .x = .5f, .y = .5f});
+      };
+      expect("Duo starts on cover", receive(), 1);
+      fold_to(3, 0); fold_to(1, 1.5f); fold_to(1, 0);
+      expect("Duo ignores invalid and duplicate poses", receive(), 0);
+      down();
+      uint32_t cover_down = outside[2];
+      expect("Duo touches only cover", cover_down && !inside[2], 1);
+      fold_to(2, 0); fold_to(2, 1);
+      expect("Duo cancels old contacts", outside[2] > cover_down, 1);
+      expect("Duo coalesces surface and orientation", receive(), 16 | 2 | 4);
+      expect("Duo drains old poses", receive(), 0);
+      down();
+      expect("Duo touches new panel", inside[2] > 0, 1);
+      close(fd);
+      fd = iokit::open_duo_panel();
+      expect("Duo replays after scene restart", receive(), 16 | 2 | 4);
+      fold_to(1, 3); fold_to(2, 1);
+      expect("Duo disambiguates rapid reopen", receive(), 48 | 2 | 4);
+      close(fd);
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    expect("dual display handoff", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+    unlink(stamp.c_str());
+    unlink(helper.c_str());
+    rmdir(libexec.c_str());
+    rmdir(usr.c_str());
     if (!write_registry(registry)) return 2;
   }
 

@@ -292,7 +292,7 @@ final class Gpu {
                         }
                     }
                     if (a.probe == Probe.SERVICES)
-                        return serviceOptions(home, socket, true, device == Device.PHONE && enableCamera);
+                        return serviceOptions(home, socket, true, device == Device.PHONE && enableCamera, device);
                     List<String> o = options(c, home, socket, device, a, enableCamera);
                     if (probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
@@ -318,17 +318,23 @@ final class Gpu {
         return new File(home, "root/System/Library/MediaCapture/ISP.mediacapture").isFile();
     }
 
-    static List<String> serviceOptions(File home, String socket, boolean restricted, boolean enableCamera) {
+    static List<String> serviceOptions(File home, String socket, boolean restricted, boolean enableCamera,
+                                       Device device) {
         List<String> options = new ArrayList<>();
         Collections.addAll(options, "--gpu", socket);
         // An earlier boot may have installed the ISP. Leave its files intact.
         // IOKit omits the camera if cameracaptured cannot use the GPU.
         boolean capture = enableCamera && hasCameraProvider(home);
         if (restricted) {
-            Collections.addAll(options, "--gpu-only", "MercuryPosterExtension", "--gpu-only", "CollectionsPoster");
+            if (device != Device.DUO) Collections.addAll(options, "--gpu-only", "MercuryPosterExtension");
+            Collections.addAll(options, "--gpu-only", "CollectionsPoster");
             if (capture) Collections.addAll(options, "--gpu-only", "cameracaptured");
-        } else if (!capture) {
-            Collections.addAll(options, "--gpu-not", "cameracaptured");
+        } else {
+            if (!capture) Collections.addAll(options, "--gpu-not", "cameracaptured");
+            // The Duo's V68 sky shader requires program-scope resources. The translator
+            // refuses it and the extension crashes on every retry, including during folds.
+            // Let only this extension take its no-Metal path until that feature is supported.
+            if (device == Device.DUO) Collections.addAll(options, "--gpu-not", "MercuryPosterExtension");
         }
         return options;
     }
@@ -827,7 +833,7 @@ final class Gpu {
     }
 
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a, boolean enableCamera) {
-        List<String> o = serviceOptions(home, socket, false, enableCamera);
+        List<String> o = serviceOptions(home, socket, false, enableCamera, device);
         addRenderingEnvironment(o, device, a);
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped

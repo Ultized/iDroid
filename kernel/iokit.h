@@ -65,6 +65,9 @@ void reset_after_fork();
 
 // Allocate the built-in display state once, before the first guest fork.
 void init_panel_power();
+// On a Duo boot, SpringBoard reads the current panel and quarter turns on change.
+bool dual_panel();
+int open_duo_panel();
 
 // Override the platform serial number (IOPlatformSerialNumber and DeviceTree serial-number)
 // reported by IOKit. Empty or null keeps the registry's default.

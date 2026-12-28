@@ -579,11 +579,12 @@ uint32_t vm_stats(int32_t* out, uint32_t cap, bool* have_occupancy = nullptr) {
   // compressor-stored pages currently in swap (vm_statistics64 rev2's swapped_count), rather than
   // leaving Activity Monitor's "Compressed" at a permanent zero. This is a proxy for host ZRAM,
   // not an in-guest compressor; host-wide used swap is not attributed here.
-  const auto guest_mem = proc::guest_memory_totals();
-  const uint64_t guest_swap_pages = guest_mem.swap / 16384ull;
-  v[32] = static_cast<uint32_t>(std::min<uint64_t>(guest_swap_pages, 0xffffffffull));
-  v[38] = static_cast<uint32_t>(guest_swap_pages & 0xffffffffull);
-  v[39] = static_cast<uint32_t>(guest_swap_pages >> 32);
+  if (cap > 32) {
+    const uint64_t guest_swap_pages = proc::guest_memory_totals().swap / 16384ull;
+    v[32] = static_cast<uint32_t>(std::min<uint64_t>(guest_swap_pages, 0xffffffffull));
+    v[38] = static_cast<uint32_t>(guest_swap_pages & 0xffffffffull);
+    v[39] = static_cast<uint32_t>(guest_swap_pages >> 32);
+  }
   uint32_t n = cap < 40 ? cap : 40;
   memcpy(out, v, n * 4);
   return n;
@@ -597,9 +598,9 @@ uint32_t vm_stats(int32_t* out, uint32_t cap, bool* have_occupancy = nullptr) {
 uint32_t vm_stats_legacy(int32_t* out, uint32_t cap) {
   constexpr uint32_t kRev0 = 12, kRev1 = 14, kRev2 = 15;
   if (cap < kRev0) return 0;
-  int32_t native[40];
+  int32_t native[4];
   bool have_occupancy = false;
-  vm_stats(native, 40, &have_occupancy);
+  vm_stats(native, 4, &have_occupancy);
   if (!have_occupancy) return 0;  // Do not advertise a successful all-zero snapshot.
   const uint32_t n = cap >= kRev2 ? kRev2 : cap >= kRev1 ? kRev1 : kRev0;
   memcpy(out, native, 4 * sizeof *out);
@@ -612,10 +613,10 @@ uint32_t vm_stats_revised64(int32_t* out, uint32_t cap) {
   constexpr uint32_t kRev0 = 24, kRev1 = 38, kRev2 = 40;
   if (cap < kRev0) return 0;
   int32_t snapshot[kRev2];
-  bool have_occupancy = false;
-  vm_stats(snapshot, kRev2, &have_occupancy);
-  if (!have_occupancy) return 0;
   const uint32_t n = cap >= kRev2 ? kRev2 : cap >= kRev1 ? kRev1 : kRev0;
+  bool have_occupancy = false;
+  vm_stats(snapshot, n, &have_occupancy);
+  if (!have_occupancy) return 0;
   memcpy(out, snapshot, n * sizeof *out);
   return n;
 }

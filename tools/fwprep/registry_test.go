@@ -480,13 +480,14 @@ func TestDuoDisplayRegistry(t *testing.T) {
 	panel := func(name string, surface uint32) *dtNode {
 		n := node(name)
 		n.props = append(n.props, dtProp{name: "surface-type", value: u32(surface)},
+			dtProp{name: "display-rotation", value: u32(270)},
 			dtProp{name: "framebuffer-identifier", value: []byte(name)})
 		return n
 	}
 	dt := node("device-tree", node("arm-io", node("disp0"), node("dispsec"), node("dispext0")),
 		node("product", panel("display0", 1), panel("display1", 2)))
 	dt.props = append(dt.props, dtProp{name: "model", value: []byte("iPhone19,4")})
-	if stamp := stampFor(dt); stamp == "duo-1\n" || stamp == "duo-2\n" || stamp == registryVersion {
+	if stamp := stampFor(dt); stamp != "duo-4\n" {
 		t.Fatal("existing Duo roots would not refresh the framebuffer registry")
 	}
 	count := make(map[string]int)
@@ -496,8 +497,13 @@ func TestDuoDisplayRegistry(t *testing.T) {
 		if n.name == "display0" || n.name == "display1" {
 			surface, _ := n.props.get("surface-type")
 			id, _ := n.props.get("framebuffer-identifier")
-			if data, ok := surface.(vData); !ok || !bytes.Equal(data, u32(0)) {
-				t.Errorf("%s: got surface type %v, want a single integrated display", n.name, surface)
+			want := map[string]uint32{"display0": 1, "display1": 2}[n.name]
+			if data, ok := surface.(vData); !ok || !bytes.Equal(data, u32(want)) {
+				t.Errorf("%s: got surface type %v, want %d", n.name, surface, want)
+			}
+			rotation, _ := n.props.get("display-rotation")
+			if data, ok := rotation.(vData); !ok || !bytes.Equal(data, u32(0)) {
+				t.Errorf("%s: got rotation %v, want portrait-native", n.name, rotation)
 			}
 			if data, ok := id.(vData); !ok || string(data) != n.name {
 				t.Errorf("%s: lost the panel identifier", n.name)
@@ -505,13 +511,21 @@ func TestDuoDisplayRegistry(t *testing.T) {
 		}
 		if n.class == "IOMobileFramebufferShim" {
 			count["framebuffers"]++
+			index, _ := n.props.get("primary")
+			want, ok := map[string]vU32{"disp0": 0, "dispsec": 1}[n.name]
+			if !ok || index != want {
+				t.Errorf("%s: got framebuffer index %#v, want CFNumber %d", n.name, index, want)
+			}
 		}
 		for _, c := range n.children {
 			visit(c)
 		}
 	}
 	visit(buildRegistry(dt, false))
-	for key, want := range map[string]int{"framebuffers": 1, "display0": 1, "display1": 1, "dispsec": 0, "dispext0": 0} {
+	for key, want := range map[string]int{
+		"framebuffers": 2, "display0": 1, "display1": 1, "disp0": 2, "dispsec": 2, "dispext0": 0,
+		"touchscreen": 1, "touchscreen-inner": 1,
+	} {
 		if count[key] != want {
 			t.Errorf("%s: got %d, want %d", key, count[key], want)
 		}

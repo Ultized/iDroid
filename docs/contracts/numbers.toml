@@ -43,6 +43,16 @@ link = "panel"
 dir = "out"
 what = "the panel's power, refresh rate and brightness"
 [[magic]]
+tag = "IDFP"
+link = "panel"
+dir = "out"
+what = "active panel after a fold handoff"
+[[magic]]
+tag = "IDFS"
+link = "panel"
+dir = "both"
+what = "one reduced panel image for a fold transition"
+[[magic]]
 tag = "IDSR"
 link = "panel"
 dir = "out"
@@ -343,3 +353,4 @@ kOrientation = 5
 kAmbientLight = 6
 kCompassMotion = 7
 kLocation = 8
+kFold = 9

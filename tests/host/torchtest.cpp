@@ -522,9 +522,21 @@ static pthread_mutex_t g_scan_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_scan_bgra[4 * 4 * 4] = {};
 static uint8_t g_scan_seq = 1;
 static bool g_scan_xr10 = false;
+static bool g_scan_half = false;
 
 static bool test_lock_scanout(hostlink::Picture* pic) {
   pthread_mutex_lock(&g_scan_lock);
+  if (g_scan_half) {
+    // Two padded rows. At 961 pixels the snapshot samples every other
+    // column and the second row, staying within the 960-pixel limit.
+    static uint16_t rows[2][964][4] = {};
+    rows[1][1][0] = 0x3800;   // 0.5
+    rows[1][1][1] = 0x4000;   // 2
+    rows[1][1][2] = 0xbc00;   // -1
+    rows[1][959][2] = 0x3c00; // 1
+    *pic = {reinterpret_cast<const uint8_t*>(rows), 961, 2, sizeof rows[0], true};
+    return true;
+  }
   if (g_scan_xr10) {
     static constexpr uint32_t rows[] = {
         (894u << 20) | (384u << 10) | 638u, 0, 0,
@@ -584,8 +596,27 @@ static void test_panel_cursor_protocol() {
               hdr[1] == 1 && hdr[2] == 2 && recv_exact_timeout(fd_a, fbuf, sizeof expected, 1000) &&
               !memcmp(fbuf, expected, sizeof expected),
           "panel converts padded BGR10_XR rows to clipped opaque RGBA8");
+    uint32_t shot[5] = {0x53464449u, 7, 0, 0, 0};
+    check(send(fd_a, shot, sizeof shot, 0) == static_cast<ssize_t>(sizeof shot) &&
+              recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == shot[0] &&
+              hdr[1] == 1 && hdr[2] == 2 && hdr[3] == 7 &&
+              recv_exact_timeout(fd_a, fbuf, sizeof expected, 1000) && !memcmp(fbuf, expected, sizeof expected),
+          "IDFS returns the requested scanout even if it hasn't changed");
     pthread_mutex_lock(&g_scan_lock);
     g_scan_xr10 = false;
+    g_scan_half = true;
+    pthread_mutex_unlock(&g_scan_lock);
+    uint8_t rgba[480][4] = {};
+    shot[1] = 8;
+    check(send(fd_a, shot, sizeof shot, 0) == static_cast<ssize_t>(sizeof shot) &&
+              recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == shot[0] &&
+              hdr[1] == 480 && hdr[2] == 1 && hdr[3] == 8 &&
+              recv_exact_timeout(fd_a, rgba, sizeof rgba, 1000) &&
+              rgba[0][0] == 128 && rgba[0][1] == 255 && rgba[0][2] == 0 && rgba[0][3] == 255 &&
+              rgba[479][2] == 255 && rgba[479][3] == 255,
+          "IDFS bounds, samples and clips a padded half-float scanout");
+    pthread_mutex_lock(&g_scan_lock);
+    g_scan_half = false;
     pthread_mutex_unlock(&g_scan_lock);
     close(fd_a);
   }
@@ -680,6 +711,21 @@ static void test_panel_cursor_protocol() {
         "socket probes and IDNP-only clients never toggle panel visibility");
 
   hostlink::set_scanout(nullptr, nullptr);
+  int fold = connect_loopback(port);
+  check(fold >= 0, "fold client connected without a scanout");
+  if (fold >= 0) {
+    uint32_t hdr[4] = {}, shot[5] = {0x53464449u, 9, 0, 0, 0};
+    check(recv_exact_timeout(fold, hdr, sizeof hdr, 1000) && hdr[0] == 0x57504449u &&
+              send(fold, shot, sizeof shot, 0) == static_cast<ssize_t>(sizeof shot) &&
+              recv_exact_timeout(fold, hdr, sizeof hdr, 1000) && hdr[0] == shot[0] &&
+              hdr[1] == 0 && hdr[2] == 0 && hdr[3] == 9,
+          "IDFS without a scanout has no pixel payload");
+    hostlink::fold_ready(2);
+    check(recv_exact_timeout(fold, hdr, sizeof hdr, 1000) && hdr[0] == 0x50464449u &&
+              hdr[1] == 2 && hdr[2] && !hdr[3],
+          "IDFP announces the new display without another CPU frame");
+    close(fold);
+  }
 }
 
 void test_scanout_pacer() {

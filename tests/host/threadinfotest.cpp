@@ -262,7 +262,11 @@ int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
 }  // namespace threads
 
 namespace proc {
-GuestMemoryTotals guest_memory_totals() { return {}; }
+static unsigned totals_reads;
+GuestMemoryTotals guest_memory_totals() {
+  ++totals_reads;
+  return {0, 0, 0, 271 * 16384ull};
+}
 int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
@@ -603,6 +607,7 @@ static void check_resident_pages() {
 // uses. Legacy caller capacities select an XNU struct revision, not an
 // arbitrary truncation of either vm_statistics layout.
 static void check_host_vm_info() {
+  proc::totals_reads = 0;
   constexpr uint32_t kHostPort = 0x103, kHostStatistics = 216, kHostInfo = 200;
   constexpr int32_t kVmInfo = 2;
   struct { uint32_t capacity, count; } specs[] = {{11, 0}, {12, 12}, {13, 12}, {14, 14}, {15, 15}, {128, 15}};
@@ -622,12 +627,14 @@ static void check_host_vm_info() {
             reply.ret == kKernInvalidArgument,
         "host_info flavor 2 is not HOST_VM_INFO");
 
+  check(!proc::totals_reads, "legacy host statistics do not request SwapPss");
   constexpr uint32_t kHostStatistics64 = 219;
   constexpr int32_t kVmInfo64 = 4;
   const struct { uint32_t capacity, count; } specs64[] = {
       {23, 0}, {24, 24}, {25, 24}, {37, 24}, {38, 38}, {39, 38}, {40, 40}, {128, 40}};
   for (const auto& spec : specs64) {
     reply = {};
+    proc::totals_reads = 0;
     check(call_thread_info(kHostPort, mig::Kobj::kHost, kVmInfo64, spec.capacity, 8, &reply, kHostStatistics64) &&
               reply.id == kHostStatistics64 + 100 &&
               reply.ret == (spec.count ? kKernSuccess : kKernFailure) && reply.count == spec.count,
@@ -635,6 +642,9 @@ static void check_host_vm_info() {
     if (spec.count)
       check(uint64_t{reply.words[0]} + reply.words[1] + reply.words[2] + reply.words[3] > 0,
             "host_statistics64 HOST_VM_INFO64 has real page counts");
+    check(proc::totals_reads == (spec.count >= 38), "only compressor-aware replies need SwapPss");
+    if (spec.count >= 38) check(reply.words[32] == 271, "compressor pages in guest units");
+    if (spec.count >= 40) check(reply.words[38] == 271 && !reply.words[39], "swapped pages in guest units");
   }
   reply = {};
   check(call_thread_info(kHostPort, mig::Kobj::kHost, kVmInfo64, 40, 8, &reply, kHostStatistics) &&

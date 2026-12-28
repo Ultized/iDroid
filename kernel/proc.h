@@ -499,6 +499,8 @@ struct Memory {
 struct GuestMemoryTotals {
   uint64_t resident, anon, file, swap;
 };
+// In a full boot, collect SwapPss for the whole guest off the requesting thread.
+void start_memory_sampler();
 GuestMemoryTotals guest_memory_totals();
 // Sum of non-PROT_NONE mappings within the guest address range (excludes ikernel's reservation).
 uint64_t guest_vsize(int host_pid);

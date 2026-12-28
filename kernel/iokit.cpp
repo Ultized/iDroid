@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/xattr.h>
@@ -29,6 +30,7 @@
 #include <new>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -40,6 +42,7 @@
 #include "carplay_touch.h"
 #include "commpage.h"
 #include "device_id.h"
+#include "fileport.h"
 #include "frame_pace.h"
 #include "frame_phase.h"
 #include "gen/island_phones.inc"
@@ -76,12 +79,70 @@ bool g_adaptive_phase = false;
 bool g_dynamic_island = false;
 
 namespace {
-std::atomic<bool>* g_panel_on;
+// Surface types 1 and 2 are also the power bits for the cover and inner display.
+std::atomic<uint32_t>* g_panel_power;
+struct DuoPanel {
+  shm::Lock lock;
+  // Surface in bits 0..1, CCW quarter turns in 2..3. A new high part on each
+  // fold keeps an earlier completion from unblocking a later fold to the same screen.
+  std::atomic<uint32_t> pose;
+  std::atomic<uint32_t> pending;
+  std::atomic<uint32_t> first_frame;
+  std::atomic<uint64_t> deadline_ms;
+};
+DuoPanel* g_duo;
+int g_scene_fd, g_display_fd;
+
+bool duo_ready() {
+  if (strcmp(identity::get().machine, "iPhone19,4")) return false;
+  char file[path::kMax];
+  if (path::resolve("/usr/libexec/idroid-duo.dylib", true, file) || access(file, R_OK)) return false;
+  // A root prepared before the two framebuffer services has just one digitizer.
+  if (path::resolve("/System/Library/Caches/idroid/registry.version", true, file)) return false;
+  int fd = open(file, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char stamp[32];
+  ssize_t n = read(fd, stamp, sizeof stamp);
+  close(fd);
+  return n > 0 && std::string_view(stamp, n) == "duo-4\n";
+}
+
+// Called with the shared lock. A change may arrive while SpringBoard is launching or
+// restarting. Retain only the latest complete state and never stall the HID thread.
+void publish_pose(uint32_t pose) {
+  g_duo->pose.store(pose);
+  uint32_t old;
+  while (read(g_scene_fd, &old, sizeof old) < 0 && errno == EINTR) {}
+  while (send(g_display_fd, &pose, sizeof pose, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
+}
+
+unsigned active_panel() {
+  return g_duo ? g_duo->pose.load() & 3 : 1;
+}
 }
 
 void init_panel_power() {
-  // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
-  g_panel_on = new (shm::alloc(sizeof(*g_panel_on))) std::atomic<bool>(true);
+  // All clients inherit the same endpoints and power state across guest forks.
+  int fd[2];
+  if (duo_ready() && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fd) == 0) {
+    g_scene_fd = fileport::add_endpoint(fd[0]);
+    g_display_fd = fileport::add_endpoint(fd[1]);
+    if (g_scene_fd >= 0 && g_display_fd >= 0) {
+      g_duo = shm::make<DuoPanel>();
+      g_duo->pose.store(g_panel_width && g_panel_width < identity::get().panel_width ? 1 : 2);
+    }
+  }
+  g_panel_power = new (shm::alloc(sizeof(*g_panel_power))) std::atomic<uint32_t>(active_panel());
+}
+
+bool dual_panel() { return g_duo != nullptr; }
+
+int open_duo_panel() {
+  if (!g_duo) { errno = ENODEV; return -1; }
+  shm::Hold hold(g_duo->lock);
+  int fd = fcntl(g_scene_fd, F_DUPFD_CLOEXEC, 0);
+  if (fd >= 0) publish_pose(g_duo->pose.load());
+  return fd;
 }
 
 namespace {
@@ -119,6 +180,14 @@ constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
 #define kPanelWidth (g_panel_width ? g_panel_width : identity::get().panel_width)
 #define kPanelHeight (g_panel_height ? g_panel_height : identity::get().panel_height)
 #define kPanelPpi (g_panel_ppi ? g_panel_ppi : identity::get().panel_ppi)
+
+struct PanelGeometry { uint32_t width, height, ppi; };
+PanelGeometry panel_geometry(unsigned panel) {
+  if (!g_duo) return {kPanelWidth, kPanelHeight, kPanelPpi};
+  if (panel == 1) return {1398, 2034, 460};
+  const auto& inner = identity::get();
+  return {inner.panel_width, inner.panel_height, inner.panel_ppi};
+}
 
 // ---- values (OSObject trees) ---------------------------------------------------------------
 
@@ -692,6 +761,9 @@ int add_node(const Value& v, int parent) {
       // accelerator for cameracaptured, announcing the camera makes the
       // service abort repeatedly ("Output can't be nil", #1672).
       const Value* name = c.get("name");
+      // Legacy boots without the panel helper still drive one built-in service.
+      if (!g_duo && name && (name->s == "dispsec" || name->s == "touchscreen-inner") &&
+          !strcmp(identity::get().machine, "iPhone19,4")) continue;
       if (name && name->s == "iDroidCamera") {
         const Value* cls = c.get("class");
         if (cls && cls->s == "AppleCamera" &&
@@ -1185,27 +1257,39 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
-// The Duo names both panels under /product. The inner display (display1)
-// is the firmware default; --panel selects the smaller cover display
-// (display0) when folded. Match the single framebuffer and its digitizer
-// by the device tree's UUID. Keep the product's own shape on both panels.
+// Match each framebuffer and digitizer to the same /product/displayN. Their
+// identities stay fixed across a fold, even while both displays are powered.
+int g_inner_touch = -1;
 bool select_phone_panel(const Node& product) {
-  const Value* ids[2] = {};
+  Value uuid[2];
   for (int i : product.children) {
-    const Node& n = g_nodes[i];
-    if (n.name == "display0" || n.name == "display1")
-      ids[n.name.back() - '0'] = n.props.get("framebuffer-identifier");
+    Node& n = g_nodes[i];
+    if (n.name != "display0" && n.name != "display1") continue;
+    const Value* id = n.props.get("framebuffer-identifier");
+    if (!id || id->t != Value::kData || id->s.find('\0') != 36) return false;
+    auto& value = uuid[n.name.back() - '0'];
+    value.t = Value::kString;
+    value.s = id->s.substr(0, 36);
   }
-  if (!ids[0] || !ids[1]) return false;
-  const Value& id = *ids[kPanelWidth < identity::get().panel_width ? 0 : 1];
-  if (id.t != Value::kData || id.s.find('\0') != 36) return false;
-  Value uuid;
-  uuid.t = Value::kString;
-  uuid.s = id.s.substr(0, 36);
-  for (auto& n : g_nodes)
-    if (n.cls == "IOMobileFramebufferShim") set_prop(n.props, "IOMFBUUID", uuid);
-  if (int touch = hid_node_of(0x0d, 4); touch >= 0)
-    set_prop(g_nodes[touch].props, "displayUUID", uuid);
+  if (uuid[0].s.empty() || uuid[1].s.empty()) return false;
+  if (!g_duo) {
+    Value integrated;
+    integrated.t = Value::kData;
+    integrated.s.assign(4, '\0');
+    for (int i : product.children) {
+      Node& n = g_nodes[i];
+      if (n.name == "display0" || n.name == "display1") set_prop(n.props, "surface-type", integrated);
+    }
+  }
+  const int single = kPanelWidth < identity::get().panel_width ? 0 : 1;
+  for (auto& n : g_nodes) {
+    if (n.cls == "IOMobileFramebufferShim")
+      set_prop(n.props, "IOMFBUUID", uuid[g_duo ? n.name == "dispsec" : single]);
+    if (n.name == "touchscreen" || n.name == "touchscreen-inner") {
+      if (n.name == "touchscreen-inner") g_inner_touch = static_cast<int>(&n - g_nodes.data());
+      set_prop(n.props, "displayUUID", uuid[g_duo ? n.name == "touchscreen-inner" : single]);
+    }
+  }
   return true;
 }
 
@@ -1217,12 +1301,11 @@ void sync_display_timing() {
       if (kv.first == key) return &kv.second;
     return nullptr;
   };
-  const uint32_t w = kPanelWidth;
-  const uint32_t h = kPanelHeight;
-  const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
   const uint32_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint32_t>(hostlink::g_refresh_hz) : 0;
   for (auto& n : g_nodes) {
     if (n.cls != "IOMobileFramebufferShim") continue;
+    const auto [w, h, pitch] = panel_geometry(n.name == "dispsec" ? 2 : 1);
+    const uint32_t ppi = pitch ? pitch : 227;
     if (hz) {
       // Refresh attributes are intervals, not Hz: 32.32 seconds and guest Mach ticks.
       // Publish them even on the phone, whose shim has no TimingElements. The virtual
@@ -2708,15 +2791,20 @@ struct FrameInfo {
   FramePhase phase;
   FramePace pace;
   std::mutex lock;  // all of it
-  uint32_t* queue = nullptr;  // mapped in the guest
-  uint32_t notify_port = 0;   // the client's receive right, by name
-  uint32_t mask = 0;          // the values the client wants
-  bool on = false;            // the notification is
+  // One host refresh clock, but each built-in framebuffer has its own client.
+  // Keep both registrations alive across a handoff, including late completions.
+  struct Client {
+    uint32_t* queue = nullptr;
+    uint32_t notify_port = 0;
+    uint32_t mask = 0;
+    bool on = false;
+  } clients[2];
   bool carried = false;       // a thread of this process carries the host's reports
   bool untold = false;        // the host has none to carry: the swaps it shows are told of here
   // The presentation time each of the last swaps asked for, to tell it back.
   struct Asked {
     uint32_t swap;
+    unsigned panel;
     uint64_t requested;
   } asked[64] = {};
   uint32_t asked_next = 0;
@@ -2739,11 +2827,11 @@ bool frame_info_untold() {
 }
 
 // A swap was given: what it asked for is told back with its report.
-void frame_info_asked(uint32_t swap, uint64_t requested) {
+void frame_info_asked(uint32_t swap, unsigned panel, uint64_t requested) {
   FrameInfo& f = g_frame_info;
   std::lock_guard<std::mutex> hold(f.lock);
-  if (!f.on) return;
-  f.asked[f.asked_next++ % (sizeof f.asked / sizeof f.asked[0])] = {swap, requested};
+  if (!f.clients[panel - 1].on) return;
+  f.asked[f.asked_next++ % std::size(f.asked)] = {swap, panel, requested};
 }
 
 // CLOCK_MONOTONIC nanoseconds as the guest's mach time: both run on the host's counter, and
@@ -2777,7 +2865,7 @@ uint64_t ns_of_mach_time(uint64_t mach) {
 uint64_t frame_info_asked_glass(uint64_t requested, uint64_t period_ns, uint64_t* lead_ns) {
   FrameInfo& f = g_frame_info;
   std::lock_guard<std::mutex> hold(f.lock);
-  if (!f.on || !requested || !period_ns || !f.lead_ns || !f.glass_ns) return 0;
+  if (!f.clients[active_panel() - 1].on || !requested || !period_ns || !f.lead_ns || !f.glass_ns) return 0;
   const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.phase.lead(f.lead_ns);
   uint64_t asked = ns_of_mach_time(requested) + lead;
   const uint64_t now_ns = frames_now_ns();
@@ -2796,7 +2884,17 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_
                      uint64_t delivery = 0) {
   FrameInfo& f = g_frame_info;
   std::lock_guard<std::mutex> hold(f.lock);
-  if (!f.on || !f.queue || !f.notify_port || !f.mask) return;
+  unsigned panel = g_duo ? 0 : 1;
+  uint64_t requested = 0;
+  for (const FrameInfo::Asked& a : f.asked) {
+    if (a.swap != swap || !a.panel) continue;
+    panel = a.panel;
+    requested = a.requested;
+    break;
+  }
+  if (!panel) return;
+  const auto& client = f.clients[panel - 1];
+  if (!client.on || !client.queue || !client.notify_port || !client.mask) return;
   const uint64_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint64_t>(hostlink::g_refresh_hz) : 60;
   const uint64_t now = commpage::absolute_time();
   uint64_t when;
@@ -2836,20 +2934,17 @@ void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_
   }
   if (when < f.told) when = f.told;
   f.told = when;
-  uint64_t requested = 0;
-  for (const FrameInfo::Asked& a : f.asked)
-    if (a.swap == swap) requested = a.requested;
   uint64_t words[2 + kFrameInfoCount] = {0, swap};
   uint32_t n = 2;
-  if (f.mask & kFramePresentation) words[0] |= kFramePresentation, words[n++] = when;
-  if ((f.mask & kFrameRequested) && requested) words[0] |= kFrameRequested, words[n++] = requested;
+  if (client.mask & kFramePresentation) words[0] |= kFramePresentation, words[n++] = when;
+  if ((client.mask & kFrameRequested) && requested) words[0] |= kFrameRequested, words[n++] = requested;
   if (log_on(Log::kFrames))
     logf("frame info: swap %u on the glass %lld us ago (lead %llu us, measured %llu), asked for %lld us after",
          swap, (long long)(now - when) * 1000000 / (long long)commpage::kFrequency,
          (unsigned long long)(!glass_ns ? 0 : g_glass_lead_us >= 0 ? g_glass_lead_us : f.phase.lead(f.lead_ns) / 1000),
          (unsigned long long)lead_ns / 1000,
          requested ? ((long long)requested - (long long)when) * 1000000 / (long long)commpage::kFrequency : 0);
-  data_queue_put(f.queue, kFrameInfoQueueSize, f.notify_port, words, n * 8);
+  data_queue_put(client.queue, kFrameInfoQueueSize, client.notify_port, words, n * 8);
 }
 
 // The swaps the host's screen has shown, each to its report, for as long as the process lives.
@@ -2884,14 +2979,14 @@ void* carry_frame_info(void*) {
 
 // The notification goes on or off. On, a thread of this process starts to carry the host's
 // reports, once.
-void frame_info_enable(bool on) {
+void frame_info_enable(unsigned panel, bool on) {
   FrameInfo& f = g_frame_info;
   std::lock_guard<std::mutex> hold(f.lock);
-  if (!on) {
+  f.clients[panel - 1].on = on;
+  if (!f.clients[0].on && !f.clients[1].on) {
     f.phase = {};
     f.pace = {};
   }
-  f.on = on;
   if (!on || f.carried || !frame_info_told()) return;
   pthread_t thread;
   if (create_host_thread(&thread, nullptr, carry_frame_info, nullptr) != 0) {
@@ -2928,6 +3023,9 @@ struct SwapLayer {
 };
 struct Swap {
   uint32_t id = 0;
+  unsigned panel = 1;
+  uint32_t handoff = 0;
+  bool inactive = false;
   uint32_t surface = 0;
   std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
@@ -3012,7 +3110,7 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
 // the swap. `not_before_ns`: the time the screen is not to show the picture
 // before (0: none; kernel/frame_pace.h).
 bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
-             uint64_t not_before_ns = 0) {
+             uint64_t not_before_ns = 0, bool* delivered = nullptr) {
   using Result = gpulink::SwapResult;
   const bool changed = surface_id != g_front.id;
   hostlink::Picture picture{};
@@ -3082,6 +3180,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
+  if (delivered) *delivered = true;
   if (!on_host) hostlink::changed();
   // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
   // nor of those an older host shows.
@@ -3248,6 +3347,37 @@ bool swap_replaces_frame(const Swap& swap) {
   return swap.presentable || Composer::composes(swap);
 }
 
+// BackBoard submits a blank scanout while SpringBoard transfers the workspace.
+// Keep the old front until the new scene is ready, including when an app really
+// draws a black frame. Bound the wait in case SpringBoard exits mid-transition.
+bool awaiting_scene() {
+  if (!g_duo->pending.load()) return false;
+  shm::Hold hold(g_duo->lock);
+  const uint32_t pending = g_duo->pending.load();
+  if (!pending) return false;
+  uint32_t reply;
+  bool ready = false;
+  while (recv(g_display_fd, &reply, sizeof reply, MSG_DONTWAIT) == sizeof reply)
+    if ((reply & ~12u) == pending) ready = true;
+  if (!ready && frames_now_ms() < g_duo->deadline_ms.load()) return true;
+  g_duo->pending.store(0);
+  ILOG(kFrames, "Duo: scene %u %s", pending, ready ? "ready" : "timed out");
+  return false;
+}
+
+// Opening the scanout is not enough to change the host transform. The first
+// swap can still be queued behind its producer or superseded without showing.
+bool present_panel(const Swap& frame, uint32_t surface, Swap* direct = nullptr,
+                   bool combine = false, uint64_t not_before_ns = 0) {
+  bool delivered = false;
+  bool copied = present(frame.id, surface, direct, combine, not_before_ns, &delivered);
+  if (delivered && frame.handoff && g_duo->first_frame.load() == frame.handoff) {
+    uint32_t token = frame.handoff;
+    if (g_duo->first_frame.compare_exchange_strong(token, 0)) hostlink::fold_ready(frame.panel);
+  }
+  return copied;
+}
+
 void* show_swaps(void*) {
   // Only this dedicated display worker gets render priority. SwapEnd itself
   // can run on a guest worker that will later take unrelated work.
@@ -3294,10 +3424,12 @@ void* show_swaps(void*) {
       shown.clear();
       continue;
     }
-    if (superseded_evented) {
-      // A newer valid evented swap is already queued behind this one while presentation
-      // is off the host display. Release any pending signals from the previous uncopied
-      // front BEFORE waiting on this swap's producer events so a two-surface compositor
+    if (superseded_evented || swap.inactive || swap.panel != active_panel() ||
+        (g_duo && swap.handoff != (g_duo->pose.load() & ~12u))) {
+      // Never queue a transitional scanout for later presentation. Its release
+      // may be the very fence the new scene needs before it can draw. Release
+      // any pending signals from the previous uncopied front before waiting
+      // on this swap's producer events so a two-surface compositor
       // reusing that buffer cannot deadlock against its own release, then retire this
       // swap's signals immediately without calling present().
       if (!shown.empty()) {
@@ -3340,11 +3472,11 @@ void* show_swaps(void*) {
       shown.clear();
       // A composed picture is the CPU's, in a surface of the composer's own the GPU never drew:
       // the host's display has no texture of it, so it goes by the panel link.
-      if (uint32_t composed_surface = g_composer.shown(swap)) present(swap.id, composed_surface);
+      if (uint32_t composed_surface = g_composer.shown(swap)) present_panel(swap, composed_surface);
       copied = true;
     } else {
       // A previous surface still on the glass must be released first.
-      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
+      copied = present_panel(swap, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
     }
     last_present_ms = frames_now_ms();
     if (asked_ns && copied) {
@@ -3420,7 +3552,7 @@ uint64_t swap_event_name(uint32_t port) {
 }
 
 void swap_end(Swap swap) {
-  frame_info_asked(swap.id, swap.requested);
+  frame_info_asked(swap.id, swap.panel, swap.requested);
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
@@ -3430,7 +3562,7 @@ void swap_end(Swap swap) {
     // frame_hint gets queued_ns, and swaps_blank() works.
     if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      if (uint32_t shown = g_composer.shown(swap)) present_panel(swap, shown);
       return;
     }
     g_swaps.clear();
@@ -3438,7 +3570,7 @@ void swap_end(Swap swap) {
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
       logf("ikernel: no thread for the display's swaps (errno %d)", errno);
       hold.unlock();
-      if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
+      if (uint32_t shown = g_composer.shown(swap)) present_panel(swap, shown);
       return;
     }
     pthread_detach(thread);
@@ -3676,9 +3808,11 @@ HidService* hid_service(int node) {
 }
 
 HidService* hid_service_for(uint32_t page, uint32_t usage) {
+  const bool screen = g_duo && page == kUsagePageDigitizer && usage == kUsageTouchScreen;
   for (auto& h : g_hid)
     if (h.usage_page == page && h.usage == usage && g_nodes[h.node].keyboard < 0 &&
-        !g_nodes[h.node].car_touch && !g_nodes[h.node].car_controls) return &h;
+        !g_nodes[h.node].car_touch && !g_nodes[h.node].car_controls &&
+        (!screen || (h.node == g_inner_touch) == (active_panel() == 2))) return &h;
   return nullptr;
 }
 
@@ -3827,7 +3961,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   // A contact that begins at the rim of the sensor is a finger coming in over the edge
   // of the glass; the sensor says so, and edge swipes (Home, Control Center, back) are
   // only recognized for touches that began that way. 2 mm of the panel count as the rim.
-  const float kRimX = 2.0f / 25.4f * kPanelPpi / kPanelWidth, kRimY = 2.0f / 25.4f * kPanelPpi / kPanelHeight;
+  const auto [w, h, pitch] = panel_geometry(d.node == g_inner_touch ? 2 : 1);
+  const float kRimX = 2.0f / 25.4f * pitch / w, kRimY = 2.0f / 25.4f * pitch / h;
   // The sensor keeps saying so for every report of that contact, to its lift: UIKit's edge pan
   // recognizers read the flag from each sample, and one that needs some travel before it
   // begins (the Home gesture from the bottom edge) fails on moves without it.
@@ -5639,6 +5774,31 @@ void input_from_host(const hostlink::Input& in) {
     if (d && fabsf(in.x) < 4096 && fabsf(in.y) < 4096)
       scroll_event(*d, in.x, in.y, mach_time_of(d->input_time, 0));
   } else if (in.kind == hostlink::Input::kSensor) {
+    if (in.a == hostlink::kFold) {
+      if (!g_duo || (in.x != 1 && in.x != 2) || !(in.y >= 0 && in.y <= 3) ||
+          in.y != std::floor(in.y) || in.z != 0) return;
+      const uint32_t pose = static_cast<unsigned>(in.x) | (static_cast<unsigned>(in.y) << 2);
+      const uint32_t prev = g_duo->pose.load();
+      if (pose == (prev & 15)) return;
+      // Cancel contacts on their original service before changing either transform.
+      if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
+        for (uint32_t i = 0; i < std::size(g_fingers); ++i) {
+          auto& f = g_fingers[i];
+          if (f.down) touch_from_host(*d, i, 3, f.x, f.y, in.time_ns);
+        }
+      }
+      shm::Hold lock(g_duo->lock);
+      uint32_t serial = prev & ~15u;
+      if ((prev ^ pose) & 3) {
+        serial += 16;
+        g_duo->deadline_ms.store(frames_now_ms() + 3500);
+        g_duo->first_frame.store(serial | (pose & 3));
+        g_duo->pending.store(serial | (pose & 3));
+        ILOG(kFrames, "Duo: changing scene to %u", serial | (pose & 3));
+      }
+      publish_pose(serial | pose);
+      return;
+    }
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
       if (m.sensor == hostlink::kOrientation) {
@@ -6625,16 +6785,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = kIOReturnUnsupported;
           return true;
         }
-        if (!g_frame_info.queue) {
+        auto& client = g_frame_info.clients[g_duo && n.name == "dispsec" ? 1 : 0];
+        if (!client.queue) {
           uint64_t addr = 0;
           if (vm::map_anon(&addr, kFrameInfoQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
             out.ret = kIOReturnNoMemory;
             return true;
           }
-          g_frame_info.queue = reinterpret_cast<uint32_t*>(addr);
-          g_frame_info.queue[0] = kFrameInfoQueueSize;
+          client.queue = reinterpret_cast<uint32_t*>(addr);
+          client.queue[0] = kFrameInfoQueueSize;
         }
-        out.u64(reinterpret_cast<uint64_t>(g_frame_info.queue));
+        out.u64(reinterpret_cast<uint64_t>(client.queue));
         out.u64(kFrameInfoQueueBytes);
         return true;
       }
@@ -6710,7 +6871,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (opening) open_input(d);
       } else if (conn && g_nodes[conn->node].cls == "IOMobileFramebufferShim" && rd.u32() == kFrameInfoType) {
         std::lock_guard<std::mutex> hold(g_frame_info.lock);
-        g_frame_info.notify_port = rq.nports ? rq.ports[0] : 0;
+        auto& client = g_frame_info.clients[g_duo && g_nodes[conn->node].name == "dispsec" ? 1 : 0];
+        client.notify_port = rq.nports ? rq.ports[0] : 0;
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -7257,25 +7419,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
       } else if (cls == "IOMobileFramebufferShim") {
-        // The panel geometry (CLI --panel override or identity::get()). Everything else answers
-        // success with zeros.
+        const unsigned panel = g_duo && g_nodes[cn.node].name == "dispsec" ? 2 : 1;
+        const auto [width, height, pitch] = panel_geometry(panel);
         if (selector == 8 && scalar_out >= 2) {  // GetDisplaySize
-          oscal[0] = kPanelWidth;
-          oscal[1] = kPanelHeight;
+          oscal[0] = width;
+          oscal[1] = height;
         } else if (selector == 28 && scalar_out >= 1) {  // GetDotPitch
-          oscal[0] = kPanelPpi;
+          oscal[0] = pitch;
         } else if (selector == 29 && inband_out >= 8) {  // GetDisplayArea: inches, {height, width}
-          const uint32_t ppi = kPanelPpi ? kPanelPpi : 227;
-          float area_in[2] = {static_cast<float>(kPanelHeight) / ppi,
-                              static_cast<float>(kPanelWidth) / ppi};
+          const uint32_t ppi = pitch ? pitch : 227;
+          float area_in[2] = {static_cast<float>(height) / ppi, static_cast<float>(width) / ppi};
           memcpy(obytes.data(), area_in, 8);
         } else if (selector == 12 && !scalars.empty()) {  // RequestPowerChange(on)
-          const bool on = scalars[0] != 0;
-          g_panel_on->store(on, std::memory_order_release);
-          hostlink::power(on);
-          if (!on) {
-            swaps_blank();
-            if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
+          // A handover powers up the new panel before sleeping the old one. Only
+          // blank the shared host display when the last powered panel goes away.
+          const bool enable = scalars[0] != 0;
+          const unsigned before = enable ? g_panel_power->fetch_or(panel) : g_panel_power->fetch_and(~panel);
+          const bool on = (enable ? before | panel : before & ~panel) != 0;
+          if (!g_duo || on != (before != 0)) {
+            hostlink::power(on);
+            if (!on) {
+              swaps_blank();
+              if (identity::mac()) hostlink::cursor_pos(0, 0, 0, 0, kPanelWidth, kPanelHeight, false);
+            }
           }
         } else if (selector == 55 && scalars.size() == 1 && scalars[0] == 9 && inband.size() == 72) {
           // IOMobileFramebufferSetMatrix(9, m): the matrix CoreBrightness ramps for Night Shift
@@ -7286,12 +7452,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             memcpy(&v, inband.data() + 8 * i, 8);
             m[i] = static_cast<float>(static_cast<double>(v) / 4294967296.0);
           }
-          hostlink::color_matrix(m);
+          if (panel == active_panel()) hostlink::color_matrix(m);
         } else if (selector == 18 && scalar_out >= 1) {  // IsMainDisplay
-          // The virtual framebuffer drives the sole built-in panel.
-          oscal[0] = 1;
+          oscal[0] = panel == 1;  // the primary pipe, independent of the currently visible scene
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
-          oscal[0] = g_panel_on->load(std::memory_order_acquire);
+          oscal[0] = (g_panel_power->load(std::memory_order_acquire) & panel) != 0;
         } else if (selector == 74 && !scalars.empty() && scalar_out >= 2) {  // frame info: a name
           // None where nothing tells when a swap was on the glass: the compositor's timer
           // then runs free, as it does on a display that reports no timing.
@@ -7306,11 +7471,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         } else if (selector == 73 && scalars.size() >= 2 && scalars[0] == kFrameInfoType) {  // frame info: the values wanted
           std::lock_guard<std::mutex> hold(g_frame_info.lock);
-          g_frame_info.mask = static_cast<uint32_t>(scalars[1]) & ((1u << kFrameInfoCount) - 1);
+          g_frame_info.clients[panel - 1].mask = static_cast<uint32_t>(scalars[1]) & ((1u << kFrameInfoCount) - 1);
         } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // frame info: on or off
-          frame_info_enable(scalars[0] != 0);
+          frame_info_enable(panel, scalars[0] != 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
-          static uint32_t swap_id = 0;
+          static std::atomic<uint32_t> swap_id{0};
           oscal[0] = ++swap_id;
           home_cores::end();
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
@@ -7380,6 +7545,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool cursor_only = active_mask == kCursorLayer;
           Swap swap;
           swap.id = ids[0];
+          swap.panel = panel;
           swap.requested = delta ? 0 : stamps[0];
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
@@ -7389,7 +7555,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               iosurface::Props lay;
               void* base = nullptr;
               if (!iosurface::hold(ids[l], &lay, &base)) continue;
-              const bool full = lay.width >= kPanelWidth / 2 && lay.height >= kPanelHeight / 2;
+              const bool full = lay.width >= width / 2 && lay.height >= height / 2;
               if (!full && !said_before(0xC0500000ull | (static_cast<uint64_t>(l) << 16) | lay.width)) {
                 logf("iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
                      l, ids[l], (unsigned long)lay.width, (unsigned long)lay.height,
@@ -7431,7 +7597,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
               if (uint64_t name = swap_event_name(ports[1])) swap.signals.push_back({name, values[1]});
             }
           }
-          if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2], delta);
+          // Decide at submission, before an old scanout waiting in the queue
+          // can be mistaken for a new one after the scene becomes ready.
+          if (g_duo) swap.handoff = g_duo->pose.load() & ~12u;
+          if (panel != active_panel() || (g_duo && awaiting_scene())) {
+            // Complete the inactive display's fences without overwriting the visible frame.
+            swap.inactive = true;
+            swap.surface = 0;
+            swap.layers.clear();
+          } else if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2], delta);
           if (!mac || swap.surface || Composer::composes(swap) || !swap.waits.empty() || !swap.signals.empty()) {
             swap_end(std::move(swap));
           }

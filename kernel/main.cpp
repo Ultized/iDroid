@@ -395,6 +395,7 @@ int main(int argc, char** argv) {
   if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
   if (first_pid == 1) memobj::start_collector();
+  if (first_pid == 1) proc::start_memory_sampler();
   iosurface::init();
   iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.

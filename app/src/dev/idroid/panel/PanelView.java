@@ -102,6 +102,53 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final boolean homeView;
     private final boolean watch;
     private final boolean mac;
+    final boolean duo;
+    private int foldSurface, lastSurface, readySurface;
+    private DuoTransition transition;
+    private volatile boolean waitingForPanel;
+    private final Runnable finishPanelChange = this::finishFold;
+
+    android.view.View foldOverlay() {
+        return transition = new DuoTransition(this, foldSurface);
+    }
+
+    int foldTurns() { synchronized (lock) { return quarterTurns; } }
+
+    boolean canFold() {
+        synchronized (lock) { return connected && panelOn && !failed && shown(SystemClock.uptimeMillis()) > 0; }
+    }
+
+    void requestFoldImage(int request) {
+        PanelLink target;
+        synchronized (lock) { target = link; }
+        if (target != null) target.requestFoldImage(request);
+    }
+
+    @Override
+    public void onFoldImage(PanelLink source, int request, int width, int height, ByteBuffer pixels) {
+        synchronized (lock) { if (link != source) return; }
+        if (transition != null) transition.image(request, width, height, pixels);
+    }
+
+    private void finishFold() {
+        if (!waitingForPanel) return;
+        removeCallbacks(finishPanelChange);
+        waitingForPanel = false;
+        boolean timedOut = readySurface != foldSurface;
+        readySurface = 0;
+        syncRotation();
+        if (transition != null) transition.ready(timedOut);
+    }
+
+    @Override
+    public void onFoldReady(PanelLink source, int surface) {
+        post(() -> {
+            synchronized (lock) { if (link != source) return; }
+            if (surface != foldSurface || !waitingForPanel) return;
+            readySurface = surface;
+            if (transition == null || transition.confirmed(surface)) finishFold();
+        });
+    }
     /** What the pen means here: an Apple Pencil on an iPad, a mouse on an iPhone or a Mac (PenState). */
     private final PenState pen;
     /** pen.mouse() and pen.pencil(), read on every sample. */
@@ -380,6 +427,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         super(context);
         Device device = Device.current(context);
         watch = device == Device.WATCH;
+        duo = device == Device.DUO;
+        if (duo) foldSurface = Device.duoSurface(Device.hostDisplay(context));
         homeView = device == Device.HOMEVIEW;
         mac = device == Device.MAC;
         // The iPad takes an Apple Pencil; the iPhone and the Mac take none, so a mouse.
@@ -484,7 +533,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             this.link = link;
             q = quarterTurns;
         }
-        if (link != null) link.setDisplayQuarterTurns(q);
+        if (link != null) {
+            if (duo) link.setFoldDisplay(foldSurface, q);
+            link.setDisplayQuarterTurns(q);
+        }
         onConnection(link, 0);
     }
 
@@ -916,7 +968,35 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** The panel's rectangle, centered in the view. */
     private void layoutScreen(int width, int height) {
+        if (duo && android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            post(this::syncRotation);
+            return;
+        }
         int q = displayQuarterTurns(width, height);
+        if (duo) {
+            int surface = Device.duoSurface(getDisplay());
+            boolean live = canFold();
+            if (transition != null) surface = transition.target(surface, foldSurface, live);
+            if (surface != 0 && surface != foldSurface) {
+                cancelTouches();
+                if (foldSurface != 0 && live) {
+                    if (!waitingForPanel) lastSurface = foldSurface;
+                    readySurface = 0;
+                    waitingForPanel = true;
+                    removeCallbacks(finishPanelChange);
+                    postDelayed(finishPanelChange, 4000);
+                }
+                foldSurface = surface;
+            }
+            if (waitingForPanel && readySurface == foldSurface && transition != null
+                    && transition.confirmed(foldSurface)) {
+                removeCallbacks(finishPanelChange);
+                post(finishPanelChange);
+            }
+            if (transition != null) q = transition.rotation(q);
+            q = Device.duoRotation(foldSurface, q);
+        }
+        int requestedTurns = q;
         float aspect = defaultAspect;
         int panelWidth = 0, panelHeight = 0;
         long hostSize = 0;  // the host's, where the layout is made for it
@@ -942,6 +1022,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             } else {
                 hostSize = 0;
             }
+        }
+        if (duo && foldSurface != 0) {
+            // Keep the old scanout upright while the new scene lays out. The
+            // destination gets the new orientation immediately, in the same
+            // message as the change of display.
+            // The GPU reuses the dimensions negotiated at boot on both panels.
+            // Only IDFP identifies the first frame of the replacement scene.
+            if (waitingForPanel) {
+                synchronized (lock) { q = quarterTurns; }
+            }
+            int[] geometry = (waitingForPanel ? lastSurface : foldSurface) == 1 ? Device.DUO_OUTER : Device.DUO_INNER;
+            panelWidth = geometry[0];
+            panelHeight = geometry[1];
+            aspect = (float) panelWidth / panelHeight;
         }
         boolean rotated = (q & 1) != 0;
         int frameWidth = rotated ? panelHeight : panelWidth;
@@ -1005,7 +1099,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             outline.rewind();
             if (watch) outline.addRoundRect(screen, (r - l) * WATCH_CORNER, (r - l) * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
-        if (target != null) target.setDisplayQuarterTurns(q);
+        if (target != null) {
+            if (duo) target.setFoldDisplay(foldSurface, requestedTurns);
+            target.setDisplayQuarterTurns(requestedTurns);
+        }
         pixelScale = panelWidth > 0 ? (r - l) / (float) panelWidth : 0;
         placeLayer();
         Runnable told = onLayout;
@@ -2118,6 +2215,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         mouseButtons = 0;
         // A press that began on the splash stays suppressed when the connection opens.
         if (connection == 0) {
+            if (duo) {
+                removeCallbacks(finishPanelChange);
+                waitingForPanel = false;
+                readySurface = 0;
+                if (transition != null) transition.reset();
+                syncRotation();
+            }
             mouseSplashPress = false;
             cancelTvRemote(false);
         }
@@ -2744,6 +2848,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (waitingForPanel && panelOn) return true;
         if (remote != null) {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {

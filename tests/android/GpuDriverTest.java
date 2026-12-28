@@ -500,6 +500,13 @@ public class GpuDriverTest {
     }
 
     public static void main(String[] args) throws Exception {
+        if (Device.duoSurface(1168, 1712) != 1 || Device.duoSurface(1712, 1168) != 1
+                || Device.duoSurface(1672, 2364) != 2 || Device.duoSurface(2364, 1672) != 2
+                || Device.duoSurface(0, 1712) != 0) throw new AssertionError("Duo display mode");
+        for (int q = 0; q < 4; ++q) {
+            if (Device.duoRotation(2, q) != q || Device.duoRotation(1, q) != (q == 1 ? 3 : q))
+                throw new AssertionError("Duo display rotation " + q);
+        }
         checkDriverPolicy();
         checkProbeMessages();
         checkAttempts();
@@ -538,18 +545,23 @@ public class GpuDriverTest {
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", socket, "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
-            if (!Gpu.serviceOptions(home, socket, true, true).equals(expected)) throw new AssertionError("no ISP");
+            if (!Gpu.serviceOptions(home, socket, true, true, Device.PHONE).equals(expected)) throw new AssertionError("no ISP");
+            if (!Gpu.serviceOptions(home, socket, true, false, Device.DUO).equals(Arrays.asList(
+                    "--gpu", socket, "--gpu-only", "CollectionsPoster"))) throw new AssertionError("Duo services");
+            if (!Gpu.serviceOptions(home, socket, false, false, Device.DUO).equals(Arrays.asList(
+                    "--gpu", socket, "--gpu-not", "cameracaptured", "--gpu-not", "MercuryPosterExtension")))
+                throw new AssertionError("Duo wallpaper fallback");
             List<String> noCapture = Arrays.asList("--gpu", socket,
                     "--gpu-not", "cameracaptured");
-            if (!Gpu.serviceOptions(home, socket, false, true).equals(noCapture)) throw new AssertionError("no ISP, full");
+            if (!Gpu.serviceOptions(home, socket, false, true, Device.PHONE).equals(noCapture)) throw new AssertionError("no ISP, full");
             Files.createDirectories(isp.getParentFile().toPath());
             Files.createFile(isp.toPath());
-            if (!Gpu.serviceOptions(home, socket, true, false).equals(expected)) throw new AssertionError("off, restricted");
-            if (!Gpu.serviceOptions(home, socket, false, false).equals(noCapture)) throw new AssertionError("off, full");
-            if (!Gpu.serviceOptions(home, socket, false, true).equals(Arrays.asList("--gpu", socket)))
+            if (!Gpu.serviceOptions(home, socket, true, false, Device.PHONE).equals(expected)) throw new AssertionError("off, restricted");
+            if (!Gpu.serviceOptions(home, socket, false, false, Device.PHONE).equals(noCapture)) throw new AssertionError("off, full");
+            if (!Gpu.serviceOptions(home, socket, false, true, Device.PHONE).equals(Arrays.asList("--gpu", socket)))
                 throw new AssertionError("on again, full");
             expected.addAll(Arrays.asList("--gpu-only", "cameracaptured"));
-            if (!Gpu.serviceOptions(home, socket, true, true).equals(expected)) throw new AssertionError("ISP preview");
+            if (!Gpu.serviceOptions(home, socket, true, true, Device.PHONE).equals(expected)) throw new AssertionError("ISP preview");
             if (!Gpu.preferTurnip(null, "current", Device.PHONE, true)) throw new AssertionError("unstamped null home");
             if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("unstamped soc");
             Files.write(driver.toPath(), Arrays.asList("system", "old"));

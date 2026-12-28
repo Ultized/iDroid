@@ -96,14 +96,15 @@ final class PerformanceOverlay extends TextView {
         super(context);
         this.panel = panel;
         setTextColor(0xF2FFFFFF);
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, panel.duo ? 9 : 11);
+        if (panel.duo) setIncludeFontPadding(false);
         setTypeface(Typeface.MONOSPACE);
         setGravity(Gravity.CENTER);
         setClickable(false);
         setLongClickable(false);
         setFocusable(false);
         setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        int horizontal = dp(10), vertical = dp(6);
+        int horizontal = dp(panel.duo ? 5 : 10), vertical = dp(panel.duo ? 2 : 6);
         setPadding(horizontal, vertical, horizontal, vertical);
         GradientDrawable background = new GradientDrawable();
         background.setColor(0xB3000000);
@@ -221,11 +222,18 @@ final class PerformanceOverlay extends TextView {
     private void renderWaiting(PanelView.PerformanceSnapshot state) {
         String first = String.format(Locale.US, "Deliv -- | %s | %s",
                 formatMode(modeHz()), state.connected ? "sampling" : "offline");
-        setText(first + "\n" + secondLine(state));
+        render(first, state);
     }
 
     private void renderSample(Sample s, PanelView.PerformanceSnapshot state) {
-        setText(formatFirstLine(s, modeHz()) + "\n" + secondLine(state));
+        render(formatFirstLine(s, modeHz()), state);
+    }
+
+    private void render(String first, PanelView.PerformanceSnapshot state) {
+        // Leave room for the cover's camera cutout without wrapping the driver
+        // name onto a third line over the navigation title.
+        if (panel.duo) first = first.replace("Deliv ", "").replace("Mode ", "");
+        setText(first + "\n" + secondLine(state));
     }
 
     private static String secondLine(PanelView.PerformanceSnapshot state) {
@@ -248,7 +256,28 @@ final class PerformanceOverlay extends TextView {
             FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) getLayoutParams();
             top += dp(4);
             int side = dp(8);
-            if (params.topMargin != top || params.leftMargin != side || params.rightMargin != side) {
+            int gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            if (panel.duo) {
+                // Duo's status items are on the right. Keep the diagnostic readout
+                // in the top strip, beside a centered camera rather than on the widgets.
+                top = dp(2);
+                int max = Integer.MAX_VALUE;
+                if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                    int width = getResources().getDisplayMetrics().widthPixels;
+                    for (android.graphics.Rect r : insets.getDisplayCutout().getBoundingRects()) {
+                        if (r.top > 0 || r.right <= width / 2 - dp(104) || r.left >= width / 2 + dp(104)) continue;
+                        if (r.left >= dp(172)) {
+                            gravity = Gravity.TOP | Gravity.LEFT;
+                            max = r.left - 2 * side;
+                        } else {
+                            top = r.bottom + dp(2);
+                        }
+                    }
+                }
+                if (max != getMaxWidth()) setMaxWidth(max);
+            }
+            if (params.gravity != gravity || params.topMargin != top || params.leftMargin != side || params.rightMargin != side) {
+                params.gravity = gravity;
                 params.topMargin = top;
                 params.leftMargin = side;
                 params.rightMargin = side;

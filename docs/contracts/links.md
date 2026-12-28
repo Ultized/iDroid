@@ -40,6 +40,18 @@ headers are the normative text; this table is the index. All integers are little
   Framing is by fixed record size per magic, or one record a packet on `SOCK_SEQPACKET`.
 - **L4. Units are the guest's.** Coordinates are 0..1 across the panel with the origin top
   left; sensor axes and units are iOS's (`kernel/hostlink.h`, `IDSN`). The host converts.
+  On a foldable, sensor 9 is an on-change snapshot sent on connection and whenever
+  the active built-in panel or orientation changes, without a rate request. Its three
+  floats are the surface (1 cover, 2 inner), counterclockwise quarter turns of the
+  portrait buffer (0..3), and zero. Send it after cancelling the old touches.
+  The server sends `IDFP` on handoff (surface, sequence, zero) so the host can
+  apply the new orientation to the first picture from that surface. Both screens
+  can share a GPU buffer size, so dimensions alone cannot signal a handoff.
+  A host may request one reduced image of the current scanout with `IDFS`
+  (nonzero request ID, three zero words). The reply is `IDFS`, width, height,
+  request ID, and tightly packed opaque RGBA8 pixels, at most 960 on each
+  edge. Both sizes are zero if unavailable. Only the requesting client gets
+  the image, even if it opted out of regular frames. Requests may coalesce.
 - **L5. Time is `CLOCK_MONOTONIC` nanoseconds of the substrate.** A host on another clock
   asks for a clock sample (`IDTS` on the panel link) and converts. This matters across a
   virtual machine boundary, where the host's clock is not the substrate's.

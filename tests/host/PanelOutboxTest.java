@@ -80,6 +80,12 @@ public final class PanelOutboxTest {
         if (light.getInt() != SENSOR || light.getInt() != 6 || light.getFloat() != 95
                 || light.getFloat() != 100 || light.getFloat() != 109 || light.hasRemaining())
             throw new AssertionError("lost ambient light change behind motion backlog");
+        out.reading(0, PanelOutbox.FOLD, 2, 3, 0);
+        ByteBuffer fold = drain(out);
+        time(fold, 0);
+        if (fold.getInt() != SENSOR || fold.getInt() != 9 || fold.getFloat() != 2
+                || fold.getFloat() != 3 || fold.getFloat() != 0 || fold.hasRemaining())
+            throw new AssertionError("lost panel and rotation change behind motion backlog");
         for (int i = 0; i < 100; ++i) out.input.sample(400 + i, TOUCH).putInt(i).put(new byte[12]);
         for (int i = 0; i < 100;) {
             input = drain(out);

@@ -274,7 +274,7 @@ enum Device {
      * The Duo screen matching the host's own shape: the inner panel when the host is unfolded
      * (wider aspect), the outer panel when it is the narrow cover display.
      */
-    static int[] duoPanel(android.view.Display d) {
+    static int duoSurface(android.view.Display d) {
         int w = 0, h = 0;
         if (d != null) {
             android.view.Display.Mode mode = d.getMode();
@@ -283,11 +283,27 @@ enum Device {
                 h = mode.getPhysicalHeight();
             }
         }
-        if (w <= 0 || h <= 0) return DUO_INNER.clone();
+        return duoSurface(w, h);
+    }
+
+    static int duoSurface(int w, int h) {
+        // Keep the last good panel until Android publishes the replacement mode.
+        if (w <= 0 || h <= 0) return 0;
         final float host = (float) Math.max(w, h) / Math.min(w, h);
         final float inner = (float) DUO_INNER[1] / DUO_INNER[0];
         final float outer = (float) DUO_OUTER[1] / DUO_OUTER[0];
-        return Math.abs(host - inner) <= Math.abs(host - outer) ? DUO_INNER.clone() : DUO_OUTER.clone();
+        return Math.abs(host - inner) <= Math.abs(host - outer) ? 2 : 1;
+    }
+
+    static int[] duoPanel(android.view.Display d) {
+        return (duoSurface(d) == 1 ? DUO_OUTER : DUO_INNER).clone();
+    }
+
+    static int duoRotation(int surface, int turns) {
+        // On 24C69, turning the closed Home Screen left enters a pinned widget
+        // view which never leaves landscape. Use the other landscape layout for
+        // both grips. The layer, the digitizer and the orientation report agree.
+        return surface == 1 && turns == 1 ? 3 : turns;
     }
 
     /** The Duo screen as the kernel and GPU host are told of it: WxH@PPI. */

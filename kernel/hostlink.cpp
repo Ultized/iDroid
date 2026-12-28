@@ -75,6 +75,8 @@ int listen_unix(const char* path, const char* name, int backlog = 1);
 
 constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
+constexpr uint32_t kFoldReadyMagic = 0x50464449;  // 'IDFP'
+constexpr uint32_t kFoldImageMagic = 0x53464449;  // 'IDFS'
 constexpr uint32_t kCursorImageMagic = 0x42434449;  // 'IDCB'
 constexpr uint32_t kCursorPosMagic = 0x50434449;  // 'IDCP'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
@@ -171,12 +173,14 @@ uint32_t g_cursor_pos_seq = 0;  // under g_lock
 std::atomic<uint64_t> g_cursor_tick{0};  // last visible cursor update, monotonic microseconds
 uint32_t g_cursor_pos_hdr[3] = {};  // under g_lock
 uint32_t g_color_seq = 0;  // under g_lock; 0 until the display is given a colour matrix
+uint32_t g_fold_seq = 0, g_fold_surface = 0;  // under g_lock
 float g_color_matrix[9] = {};  // under g_lock
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
   bool gone = false;  // its connection ended (under g_lock)
   bool sample_clock = false;  // a client on another clock asked for a time sample
+  uint32_t fold_image = 0;  // latest one-shot request, under g_lock
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
   bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
@@ -356,6 +360,12 @@ void* touch_main(void* arg) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
       memcpy(&in.x, &w[1], 4);
+    } else if (magic == kFoldImageMagic) {
+      pthread_mutex_lock(&g_lock);
+      client->fold_image = w[0];
+      pthread_cond_broadcast(&g_cond);
+      pthread_mutex_unlock(&g_lock);
+      continue;
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;
@@ -427,6 +437,69 @@ uint64_t now_us() {
 
 uint64_t now_ms() { return now_us() / 1000ULL; }
 
+// BGR10_XR has black at 384 and white at 894. Clip extended values
+// to the panel link's eight-bit range, with opaque alpha.
+void xr_to_rgba(uint32_t px, uint8_t* d) {
+  auto channel = [](uint32_t code) -> uint8_t {
+    return (std::clamp(code & 1023u, 384u, 894u) - 384 + 1) >> 1;
+  };
+  d[0] = channel(px >> 20);
+  d[1] = channel(px >> 10);
+  d[2] = channel(px);
+  d[3] = 0xff;
+}
+
+void half_to_rgba(const uint8_t* s, uint8_t* d) {
+  __fp16 ch[4];
+  memcpy(ch, s, sizeof ch);
+  for (int c = 0; c < 3; ++c) {
+    float v = ch[c];
+    d[c] = v > 0 ? (v >= 1 ? 255 : static_cast<uint8_t>(v * 255 + 0.5f)) : 0;
+  }
+  d[3] = 0xff;
+}
+
+// Only at the start of a fold. Sample the app's own scanout under the same
+// surface hold as an ordinary panel reader. Never wait on the input thread,
+// retain a full size CPU frame or switch off direct GPU presentation.
+bool send_fold_image(int fd, uint32_t request) {
+  uint32_t hdr[4] = {kFoldImageMagic, 0, 0, request};
+  auto lock = g_scanout_lock.load();
+  auto unlock = g_scanout_unlock.load();
+  Picture p{};
+  if (!lock || !unlock || !lock(&p)) return write_all(fd, hdr, sizeof hdr);
+  const uint32_t dim = std::max(p.width, p.height);
+  const uint32_t step = dim ? (dim - 1) / 960 + 1 : 1;
+  if (!p.pixels || p.width < step || p.height < step) {
+    unlock();
+    return write_all(fd, hdr, sizeof hdr);
+  }
+  hdr[1] = p.width / step;
+  hdr[2] = p.height / step;
+  std::vector<uint8_t> rgba(hdr[1] * hdr[2] * 4);
+  uint8_t* d = rgba.data();
+  for (uint32_t y = 0; y < hdr[2]; ++y) {
+    const uint8_t* row = p.pixels + (y * step + step / 2) * p.bytes_per_row;
+    for (uint32_t x = 0; x < hdr[1]; ++x, d += 4) {
+      const uint8_t* s = row + (x * step + step / 2) * (p.rgba16f ? 8 : 4);
+      if (p.xr10) {
+        uint32_t px;
+        memcpy(&px, s, sizeof px);
+        xr_to_rgba(px, d);
+      } else if (p.rgba16f) {
+        half_to_rgba(s, d);
+      } else {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 0xff;
+      }
+    }
+  }
+  unlock();
+  return write_all(fd, hdr, sizeof hdr) && write_all(fd, rgba.data(), rgba.size());
+}
+
 // Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
 uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   auto lock = g_scanout_lock.load();
@@ -447,31 +520,17 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   for (uint32_t y = 0; y < p.height; ++y) {
     const uint8_t* s = p.pixels + y * p.bytes_per_row;
     if (p.xr10) {
-      // BGR10_XR has black at 384 and white at 894. Clip extended
-      // values to the panel link's eight-bit range, with opaque alpha.
-      auto channel = [](uint32_t code) -> uint8_t {
-        return (std::clamp(code & 1023u, 384u, 894u) - 384 + 1) >> 1;
-      };
       for (uint32_t x = 0; x < p.width; ++x, s += 4, d += 4) {
         uint32_t px;
         memcpy(&px, s, 4);
-        d[0] = channel(px >> 20);
-        d[1] = channel(px >> 10);
-        d[2] = channel(px);
-        d[3] = 0xff;
+        xr_to_rgba(px, d);
         h0 = (h0 ^ px) * kPrime;
       }
       continue;
     }
     if (p.rgba16f) {
       for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
-        __fp16 ch[4];
-        memcpy(ch, s, sizeof ch);
-        for (int c = 0; c < 3; ++c) {
-          float v = ch[c];
-          d[c] = v > 0 ? (v >= 1 ? 255 : static_cast<uint8_t>(v * 255 + 0.5f)) : 0;
-        }
-        d[3] = 0xff;
+        half_to_rgba(s, d);
         uint32_t px;
         memcpy(&px, d, 4);
         h0 = (h0 ^ px) * kPrime;
@@ -618,6 +677,7 @@ void* serve_client(void* arg) {
   uint32_t sent_cursor_img = 0;
   uint32_t sent_cursor_pos = 0;
   uint32_t sent_color = 0;
+  uint32_t sent_fold = 0;
   auto sensor_changed = [&]() {
     for (int s = 1; s <= kSensors; ++s)
       if (sent_sensor_us[s] != desired_sensor_us(s)) return s;
@@ -645,8 +705,8 @@ void* serve_client(void* arg) {
       cursor_pos_changed = !gone && !power_changed && !sensor && !cursor_img &&
                            client.wants_cursor && sent_cursor_pos != g_cursor_pos_seq;
       color_changed = client.wants_color && sent_color != g_color_seq;
-      if (gone || power_changed || client.sample_clock || sensor || cursor_img || cursor_pos_changed ||
-          color_changed || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
+      if (gone || power_changed || client.sample_clock || client.fold_image || sensor || cursor_img || cursor_pos_changed ||
+          color_changed || sent_fold != g_fold_seq || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
 
       if (g_changes == seen) {
         pthread_cond_wait(&g_cond, &g_lock);
@@ -680,6 +740,14 @@ void* serve_client(void* arg) {
       hdr[1] = g_power;
       hdr[2] = static_cast<uint32_t>(g_refresh_hz);
       hdr[3] = sent_brightness = g_brightness;
+    } else if (sent_fold != g_fold_seq) {
+      hdr[0] = kFoldReadyMagic;
+      hdr[1] = g_fold_surface;
+      hdr[2] = sent_fold = g_fold_seq;
+    } else if (client.fold_image) {
+      hdr[0] = kFoldImageMagic;
+      hdr[3] = client.fold_image;
+      client.fold_image = 0;
     } else if (client.sample_clock) {
       client.sample_clock = false;
       timespec ts;
@@ -752,6 +820,10 @@ void* serve_client(void* arg) {
     }
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
+    if (hdr[0] == kFoldImageMagic) {
+      if (!send_fold_image(fd, hdr[3])) break;
+      continue;
+    }
     if (hdr[0] && hdr[0] != kCursorImageMagic) {
       if (!write_all(fd, hdr, sizeof hdr)) break;
       if (hdr[0] == kColorMatrixMagic && !write_all(fd, color, sizeof color)) break;
@@ -2120,6 +2192,14 @@ void brightness(uint32_t slider) {
 void power(bool on) {
   pthread_mutex_lock(&g_lock);
   g_power = on;
+  pthread_cond_broadcast(&g_cond);
+  pthread_mutex_unlock(&g_lock);
+}
+
+void fold_ready(unsigned surface) {
+  pthread_mutex_lock(&g_lock);
+  g_fold_surface = surface;
+  if (++g_fold_seq == 0) ++g_fold_seq;
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
 }

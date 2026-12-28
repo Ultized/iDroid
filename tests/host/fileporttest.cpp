@@ -273,6 +273,25 @@ int main() {
   if (now.rlim_max >= 4096) limits(512, 4096);
   if (now.rlim_max >= fileport::kOpenFiles) limits(1024, fileport::kOpenFiles);
   log_init();
+  // FSEvents and the fold display channel must all stay private, including
+  // the first endpoint after the last two have been registered.
+  if (now.rlim_cur > fileport::kPrivate + 8) {
+    pid_t test = fork();
+    assert(test >= 0);
+    if (!test) {
+      int endpoints[3];
+      for (int& slot : endpoints) {
+        slot = fileport::add_endpoint(open("/dev/null", O_RDONLY));
+        assert(slot >= fileport::kPrivate);
+      }
+      for (int slot : endpoints) {
+        assert(fileport::is_endpoint(slot) && fileport::is_internal_fd(slot));
+        assert(fcntl(slot, F_GETFD) == FD_CLOEXEC);
+      }
+      _exit(0);
+    }
+    reap(test);
+  }
   pid_t child = fork();
   assert(child >= 0);
   if (!child) {

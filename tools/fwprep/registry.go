@@ -592,6 +592,11 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		services = append(services,
 			hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}),
 			hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
+		if duo {
+			// BackBoard binds a digitizer to one display for its lifetime.
+			services = append(services, hidService(id, "touchscreen-inner", "Touchscreen", 0x0D, 0x04,
+				vDict{{"DisplayIntegrated", vBool(true)}, {"LocationID", vNum(32)}}))
+		}
 	}
 	// The watch panel feeds the raw accelerometer without locationd.
 	if watch {
@@ -645,25 +650,21 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	drop(tree, "baseband")
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
-	// A Duo boot drives one panel through disp0. IOMobileFramebuffer counts
-	// the display subsystems under arm-io and waits 30 seconds for a service
-	// for each. Keep both /product/displayN descriptions for panel selection,
-	// but don't advertise a second pipe or an external port without a driver.
-	if duo {
-		drop(tree, "dispsec")
+	// IOMobileFramebuffer waits for a service for EACH display subsystem.
+	// The Duo has two built-in pipes, but no host for the external port.
+	if duo || tv {
 		drop(tree, "dispext0")
-		// Each boot has one integrated display. SpringBoard's single-display
-		// policy assigns primary content only to surface type 0. With the
-		// foldable's types 1 and 2 an auxiliary window intercepts touches.
+	}
+	if duo {
+		// Keep the distinct surface roles and panel identifiers. Both of our
+		// scanouts, including the inner one, use portrait-native buffers.
 		if product := find(tree, "product"); product != nil {
 			for _, panel := range product.children {
 				if panel.name == "display0" || panel.name == "display1" {
-					panel.props.set("surface-type", vData(u32(0)))
+					panel.props.set("display-rotation", vData(u32(0)))
 				}
 			}
 		}
-	} else if tv {
-		drop(tree, "dispext0")
 	}
 	disp0 := find(tree, "disp0")
 	if disp0 == nil && tv {
@@ -685,8 +686,11 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 			armIO.children = append(armIO.children, disp0)
 		}
 	}
-	if disp0 != nil {
-		fb := &regNode{name: "disp0", class: "IOMobileFramebufferShim",
+	addFramebuffer := func(pipe *regNode, index int) {
+		if pipe == nil {
+			return
+		}
+		fb := &regNode{name: pipe.name, class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
 			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
@@ -694,7 +698,16 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		if tv {
 			tvDisplay(fb, panels[cstr(m)])
 		}
-		disp0.children = append(disp0.children, fb)
+		if duo {
+			// The framework indexes built-in services by this number. The
+			// parent DeviceTree node's raw bytes are not a CFNumber.
+			fb.props.set("primary", vU32(index))
+		}
+		pipe.children = append(pipe.children, fb)
+	}
+	addFramebuffer(disp0, 0)
+	if duo {
+		addFramebuffer(find(tree, "dispsec"), 1)
 	}
 	if node := find(tree, "backlight"); node != nil {
 		clampBacklightEDRHeadroom(&node.props)
@@ -1139,7 +1152,7 @@ func stampFor(dt *dtNode) string {
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
 	} else if cstr(m) == "iPhone19,4" {
-		return "duo-3\n"
+		return "duo-4\n"
 	} else if cstr(m) == "HomeAccessory17,1" {
 		return "homeview-3\n"
 	} else if cstr(m) == "AppleTV14,1" {

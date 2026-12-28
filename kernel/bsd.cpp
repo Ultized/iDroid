@@ -1020,6 +1020,12 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
+  if (!strcmp(host_path, "/dev/idroid-duo-panel")) {
+    if (strcmp(g_exe_path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") ||
+        (lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
+    forced_cloexec = true;
+    return host(iokit::open_duo_panel());
+  }
   // Android writes the host-side FIFO. Only the guest installer gets a read endpoint.
   // Keep it outside the mounted root: guest and host share a Linux uid.
   if (!strcmp(host_path, "/dev/idroid-quick-actions")) {

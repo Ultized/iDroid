@@ -286,6 +286,13 @@ struct Table {
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
   std::atomic<MemoryPressure> pressure;  // shared percentage and sample validity
+  // One snapshot across the boot. Never hold a process-table lock while
+  // walking smaps_rollup, which can take hundreds of ms on a busy system.
+  shm::Lock memory_lock;
+  GuestMemoryTotals memory_totals;
+  uint64_t memory_sample_ms;
+  std::atomic<uint32_t> memory_request;
+  bool memory_sampler;
   std::atomic<int64_t> panel_hidden_since_ns;  // steady_clock ns when last panel client disconnected (0 if visible)
   std::atomic<bool> panel_hidden;              // shared cancel flag for shell resume-warm threads
   std::atomic<uint32_t> panel_resume_gen;      // bumped and futex-woken on qualifying panel resume
@@ -657,10 +664,14 @@ int guest_env(const char* gpath, const char** out) {
       if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
     char host[path::kMax];
     if (path::resolve("/usr/libexec/idroid-status-bar.dylib", true, host) == 0 && access(host, R_OK) == 0) {
-      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
+      out[n++] = iokit::dual_panel()
+          ? "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib:/usr/libexec/idroid-duo.dylib"
+          : "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib";
       static const char* hole = getenv("IDROID_CAMERA_HOLE");
       static const std::string variable = std::string("IDROID_CAMERA_HOLE=") + (hole ? hole : "");
       if (hole) out[n++] = variable.c_str();
+    } else if (iokit::dual_panel()) {
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-duo.dylib";
     }
   }
   // Only the system Camera needs CameraUI's dual-wide zoom conversion adjusted.
@@ -4439,16 +4450,14 @@ bool memory(int host_pid, Memory& out, bool want_vsize) {
   return true;
 }
 
-GuestMemoryTotals guest_memory_totals() {
-  static std::mutex mu;
-  static uint64_t last_ms = 0;
-  static GuestMemoryTotals cached{};
-  if (!g) return {};
+namespace {
+uint64_t memory_clock_ms() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
-  const uint64_t now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ull + ts.tv_nsec / 1000000ull;
-  std::lock_guard<std::mutex> hold(mu);
-  if (last_ms && now_ms >= last_ms && now_ms - last_ms < 1000) return cached;
+  return static_cast<uint64_t>(ts.tv_sec) * 1000ull + ts.tv_nsec / 1000000ull;
+}
+
+GuestMemoryTotals sample_memory() {
   GuestMemoryTotals t{};
   int32_t pids[kMaxProcs];
   const int n = host_pids(pids, kMaxProcs);
@@ -4476,9 +4485,52 @@ GuestMemoryTotals guest_memory_totals() {
     }
     t.swap += swap;
   }
-  cached = t;
-  last_ms = now_ms;
+  shm::Hold hold(g->memory_lock);
+  g->memory_totals = t;
+  g->memory_sample_ms = memory_clock_ms();
+  g->memory_request.store(0);
   return t;
+}
+
+void* memory_sampler(void*) {
+  pthread_setname_np(pthread_self(), "guest-memory");
+  (void)setpriority(PRIO_PROCESS, 0, 10);
+  for (;;) {
+    while (!g->memory_request.load()) shm::wait_raw(&g->memory_request, 0, -1);
+    sample_memory();
+  }
+}
+}  // namespace
+
+void start_memory_sampler() {
+  // Boot only, before the first fork. Seed the cache while there is one
+  // process. Further scans are entirely on demand, including after idle.
+  g->memory_request.store(1);
+  pthread_t thread;
+  if (create_host_thread(&thread, nullptr, memory_sampler, nullptr) == 0) {
+    pthread_detach(thread);
+    g->memory_sampler = true;
+  } else {
+    g->memory_request.store(0);
+  }
+}
+
+GuestMemoryTotals guest_memory_totals() {
+  if (!g) return {};
+  {
+    shm::Hold hold(g->memory_lock);
+    // SpringBoard requests host statistics synchronously while moving apps
+    // between displays. Return the last complete count and coalesce refreshes.
+    if (g->memory_request.load() || (g->memory_sample_ms && memory_clock_ms() - g->memory_sample_ms < 1000))
+      return g->memory_totals;
+    if (g->memory_sampler) {
+      g->memory_request.store(1);
+      shm::futex_wake_one(&g->memory_request);
+      return g->memory_totals;
+    }
+  }
+  // Standalone guest programs and systems without a sampler.
+  return sample_memory();
 }
 
 void set_cwd(const char* guest_cwd) {

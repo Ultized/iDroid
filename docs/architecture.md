@@ -277,6 +277,19 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   switches between **Trackpad** and the last direct mode without rebooting.
   When macOS is shown on an external display, the device running the app acts as a trackpad
   regardless of this setting.
+- **Duo display changes (`DuoFold.java`, `DuoTransition.java`, `guest/panel/Duo.m`).**
+  With both built-in displays registered, SpringBoard keeps a scene for each.
+  The app sends the active panel and orientation together over the
+  [panel link](contracts/links.md). A hinge sensor can start moving the workspace
+  early. The physical display mode confirms the choice, and a reversal or a
+  stalled hinge returns to the active panel. Touch contacts end on their original
+  digitizer. The kernel completes inactive swaps without replacing the visible
+  picture, waits for SpringBoard to transfer the scene, then announces the
+  first presented frame. The app changes the transform and input mapping together.
+  Android 13 and later can shade the moving edge using one reduced scanout
+  held in memory during the gesture. With animations disabled, the same handoff
+  works without requesting that picture. A missing hinge sensor leaves display
+  mode changes in control.
 - **Mac menus (`MacMenuBar.java`).** In either direct mode tap a menu title, then tap
   an item. In full screen, tap the top edge once to reveal the menu bar first. The Aqua
   agent checks the on-screen menu bar bounds on demand. Only a short tap on a visible
