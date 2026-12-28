@@ -39,7 +39,7 @@ func TestDuoCacheSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	copy(header[0x58:], id)
-	check(header, 1)
+	check(header, 5)
 	if p := activePatches[0]; p.addr != 0x184375944 || p.sum == "" || !slices.Equal(p.words, []uint32{0x8b001275}) {
 		t.Fatalf("unexpected display query patch: %+v", p)
 	}
@@ -50,13 +50,65 @@ func TestDuoCacheSelection(t *testing.T) {
 	header[14] = '2'
 	check(header, 0)
 	header[14] = '1'
-	check(header, 1)
+	check(header, 5)
 	if err := os.Rename(main, main+".01"); err != nil {
 		t.Fatal(err)
 	}
 	selectCodePatches(dir)
 	if len(activePatches) != 0 {
 		t.Fatal("a subcache without a main file selected code patches")
+	}
+}
+
+func TestDuoRotationOverlay(t *testing.T) {
+	// Place all the private sites in a synthetic mapping. A partially
+	// published set would rotate the home screen but strand apps in
+	// portrait, or read a pose for a second screen that doesn't exist.
+	dir := t.TempDir()
+	main := filepath.Join(dir, x1CacheName)
+	path := filepath.Join(dir, alwaysFile)
+	b := patchCacheFile(0x48)
+	le.PutUint32(b[0x40+28:], 5)
+	patches := slices.Clone(patchesByCache[duoCacheUUID])
+	want := []uint32{0xD2800040, 0xD2800000, 0x52800020, 0xF27AF81F}
+	if len(patches) != 1+len(want) {
+		t.Fatalf("unexpected Duo patch count: %d", len(patches))
+	}
+	seen := make(map[uint64]bool)
+	for i, w := range want {
+		p := &patches[1+i]
+		if seen[p.addr] || p.addr%4 != 0 || p.cpuSubcache != ".38" || !p.always || !slices.Equal(p.words, []uint32{w}) {
+			t.Fatalf("invalid private display patch: %+v", p)
+		}
+		if digest, err := hex.DecodeString(p.sum); err != nil || len(digest) != sha256.Size {
+			t.Fatalf("invalid display target digest at %#x", p.addr)
+		}
+		seen[p.addr] = true
+		p.addr = 0x10040 + 4*uint64(i)
+		copy(b[0x1040+4*i:], u32(uint32(i+1)))
+		sum := sha256.Sum256(b[0x1040+4*i : 0x1044+4*i])
+		p.sum = hex.EncodeToString(sum[:])
+	}
+	apply := func() error {
+		t.Helper()
+		if err := os.WriteFile(main+".38", b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return saveOverlayFile(main, dir, duoCacheUUID, alwaysFile, patches)
+	}
+	if err := apply(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "uuid "+duoCacheUUID+"\n10040 d2800040\n10044 d2800000\n10048 52800020\n1004c f27af81f\nend\n" {
+		t.Fatalf("wrong private overlay: %q, %v", got, err)
+	}
+	b[0x104c] ^= 1
+	if apply() == nil {
+		t.Fatal("accepted a modified final site")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("kept an incomplete or stale orientation overlay")
 	}
 }
 
@@ -110,7 +162,7 @@ func TestDuoInnerShape(t *testing.T) {
 	}
 }
 
-func TestDuoShapeOverlay(t *testing.T) {
+func TestDuoDisplayOverlay(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -126,7 +178,7 @@ func TestDuoShapeOverlay(t *testing.T) {
 	hdr := make([]byte, 0x100)
 	copy(hdr, x1CacheMagic)
 	write(main, hdr)
-	if err := saveDuoScreenShape(root); err != nil {
+	if err := saveDuoDisplayOverlay(root); err != nil {
 		t.Fatal("unrecognized x1 requested a device tree:", err)
 	}
 	id, _ := hex.DecodeString(duoCacheUUID)
@@ -134,7 +186,7 @@ func TestDuoShapeOverlay(t *testing.T) {
 	write(main, hdr)
 	path := filepath.Join(dir, alwaysFile)
 	write(path, []byte("uuid "+duoCacheUUID+"\nend\n"))
-	if err := saveDuoScreenShape(root); err == nil {
+	if err := saveDuoDisplayOverlay(root); err == nil {
 		t.Fatal("accepted a missing device tree")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {

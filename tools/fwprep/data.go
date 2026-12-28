@@ -157,8 +157,8 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 		if err := ensureIndicatorAssets(root); err != nil {
 			return fmt.Errorf("secure indicator assets: %w", err)
 		}
-		if err := saveDuoScreenShape(root); err != nil {
-			return fmt.Errorf("Duo screen shape: %w", err)
+		if err := saveDuoDisplayOverlay(root); err != nil {
+			return fmt.Errorf("Duo display overlay: %w", err)
 		}
 		seedScreenRecording(root)
 	}

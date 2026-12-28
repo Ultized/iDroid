@@ -978,6 +978,27 @@ var patchesByCache = map[string][]codePatch{
 	// (add x21, x19, x0, lsl #4), without delaying a successful query.
 	duoCacheUUID: {
 		{addr: 0x184375944, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B001275}},
+		// One virtual panel, on both sides of the fold. The display resolver
+		// needs surface 0 for primary content and working touch. Only the
+		// SpringBoard window scene needs the resizable layout (surface 2):
+		// the home screen and the app switcher both check this role. Keep
+		// the app's own resizing capability and orientation lock in effect.
+		// SBWindowScene.surfaceType: mov x0, #2.
+		{addr: 0x228433590, cpuSubcache: ".38", always: true,
+			sum: "b811034370cee20bad0c9b3c5a79c364eb5315f2cbdeefca144413db5b95d658", words: []uint32{0xD2800040}},
+		// The single HID orientation stream populates pose slot 0. Slot 2
+		// would wait for a second accelerometer. The framebuffer is already
+		// portrait-native, so don't also apply the hinge's quarter turn.
+		// SBTraitsEmbeddedDisplayPipelineManager: mov x0, #0.
+		// SBWindowScene: use the identity conversion in both directions.
+		{addr: 0x22892F2EC, cpuSubcache: ".38", always: true,
+			sum: "dd6d7ef6dd39567905de26935d0a610a7ba87a3d4cebc6c4d68cb6417a07a0d4", words: []uint32{0xD2800000}},
+		{addr: 0x228CFF434, cpuSubcache: ".38", always: true,
+			sum: "9fe3c68a1a4beab092f48310f8f676e0694c4a94d992197ae3627410684d629d", words: []uint32{0x52800020}},
+		// SBStatusBarWindow decides whether it rotates before the screen
+		// type settles at 0x20. Accept both 0 and 0x20 (tst x0, #~0x20).
+		{addr: 0x228C4E474, cpuSubcache: ".38", always: true,
+			sum: "f77942562a4c578ef34ab20889879089a62792adab0faaa2d51ec7093a0f6ef5", words: []uint32{0xF27AF81F}},
 	},
 	// Mac17,13 (26C62): the same libmalloc reservation fallback as 26B131,
 	// at this build's strict flag load. No iOS or old CoreUI patches apply.
@@ -1272,7 +1293,9 @@ func duoInnerShape(dt *dtNode) (codePatch, error) {
 // The tree is available after installation of the registry, later than
 // the standalone cache pass. Refresh this private overlay on data setup
 // and on upgrades of an existing root, without rewriting SpringBoard.
-func saveDuoScreenShape(root string) error {
+// Publish the layout, orientation and camera geometry together only
+// after all their original targets have passed validation.
+func saveDuoDisplayOverlay(root string) error {
 	rel := filepath.Join("private/preboot/Cryptexes/OS", iosCacheDir)
 	dir := filepath.Join(root, rel)
 	main := filepath.Join(dir, x1CacheName)
@@ -1307,7 +1330,8 @@ func saveDuoScreenShape(root string) error {
 		}
 		return err
 	}
-	return saveOverlayFile(main, dir, duoCacheUUID, alwaysFile, []codePatch{patch})
+	patches := slices.Concat(patchesByCache[duoCacheUUID], []codePatch{patch})
+	return saveOverlayFile(main, dir, duoCacheUUID, alwaysFile, patches)
 }
 
 // The file a patch with cpuSubcache goes to.
