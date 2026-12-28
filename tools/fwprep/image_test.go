@@ -22,16 +22,31 @@ import (
 )
 
 func TestInstallEntries(t *testing.T) {
-	const cache = "dyld_shared_cache_arm64e"
+	for _, cache := range []string{"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"} {
+		t.Run(cache, func(t *testing.T) {
+			testInstallEntries(t, cache)
+		})
+	}
+}
+
+func testInstallEntries(t *testing.T, cache string) {
 	regular := func(name string) apfs.Entry {
 		return apfs.Entry{Name: name, Type: uint16(types.DT_REG)}
 	}
 	main, large := regular(cache), regular(cache+".81.dyldlinkedit")
-	other := regular("other.symbols")
-	entries := []apfs.Entry{main, regular(cache + ".atlas"), large, regular(cache + ".symbols"), regular(cache + ".map"), other}
+	symbols, other := regular(cache+".symbols"), regular("other.symbols")
+	entries := []apfs.Entry{main, regular(cache + ".atlas"), large, symbols, regular(cache + ".map"), other}
+	// dyld reads local symbols from the sidecar. Only the linkedit subcache moves to the front.
+	want := []apfs.Entry{large, main, symbols, other}
 	for _, dir := range []string{iosCacheDir, macCacheDir} {
-		filter := installEntries(false, dir)
-		if got := filter(dir, slices.Clone(entries)); !slices.Equal(got, []apfs.Entry{large, main, other}) {
+		root := t.TempDir()
+		opts := installOptions(root, false, dir)
+		filter := opts.filter
+		// A missing file would fail if the installer tried to patch the symbols as code.
+		if err := opts.afterWrite(filepath.Join(root, dir, symbols.Name)); err != nil {
+			t.Errorf("preparing symbols in %s: %v", dir, err)
+		}
+		if got := filter(dir, slices.Clone(entries)); !slices.Equal(got, want) {
 			t.Errorf("cache in %s: %v", dir, got)
 		}
 		if got := filter(dir+"/nested", slices.Clone(entries)); !slices.Equal(got, entries) {
@@ -45,7 +60,7 @@ func TestInstallEntries(t *testing.T) {
 	if got := watch("", []apfs.Entry{regular(".file"), other}); !slices.Equal(got, []apfs.Entry{other}) {
 		t.Errorf("system root: %v", got)
 	}
-	if got := watch(iosCacheDir, slices.Clone(entries)); !slices.Equal(got, []apfs.Entry{large, main, other}) {
+	if got := watch(iosCacheDir, slices.Clone(entries)); !slices.Equal(got, want) {
 		t.Errorf("system cache: %v", got)
 	}
 }

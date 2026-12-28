@@ -1483,8 +1483,8 @@ func cacheMain(dir string) string {
 	return ""
 }
 
-// prepareCache prepares the cache files in dir in place and deletes what the device has no
-// use for (the symbols, the atlas).
+// prepareCache prepares the cache in place, removing atlas and map files
+// and leaving the local symbols untouched.
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	selectCodePatches(dir)
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))

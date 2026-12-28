@@ -66,8 +66,8 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    blocks and inflates complete zlib chunks directly into the worker's output buffer.
    One walker creates parent directories. Workers create
    empty directories and unpack files, writing each inode once before linking or copying
-   its other names. The install skips the dyld symbols, atlas and maps that cache
-   preparation would delete. The standalone `fwprep extract` keeps them.
+   its other names. Installation keeps the dyld `.symbols` file for local symbol lookups
+   and skips `.atlas` and `.map` files. The standalone `fwprep extract` keeps all three.
 3. **Shared cache (`fwprep cache`).** During installation, each worker rebases a subcache
    at slide 0 and rewrites thread-pointer accesses and ISA compatibility instructions
    (`-ldar`, `-nopauth`, `-nolse2`) as soon as it finishes writing that file. This avoids reading

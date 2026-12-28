@@ -100,8 +100,8 @@ const (
 	macCacheDir = "System/Library/dyld"
 )
 
-// Only filter the volume that holds the cache. On the phone, writing the symbols
-// just to remove them in prepareCache would cost another 1.25 GB.
+// Only filter the volume that holds the cache. Skip atlas and map files
+// before unpacking, but keep the local symbols for dyld.
 func installEntries(system bool, cacheDir string) entryFilter {
 	return func(dir string, entries []apfs.Entry) []apfs.Entry {
 		if system && dir == "" {
