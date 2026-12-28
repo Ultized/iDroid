@@ -41,6 +41,7 @@
 #include "readahead.h"
 #include "shm.h"
 #include "signals.h"
+#include "slice_ops.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -85,7 +86,12 @@ pacga::Region g_pacga_regions[kMaxPacgaRegions];
 int g_npacga_regions;
 vm::Range g_corecrypto;  // code that checks its own bytes: never rewritten
 uint64_t g_pacga_sites;
-std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
+std::atomic_flag g_stub_lock = ATOMIC_FLAG_INIT;
+struct CsscRegion {
+  uint64_t lo;
+  std::atomic<uint32_t> used;
+};
+CsscRegion g_cssc[kMaxExecMaps];
 
 // The cache's main file name: dyld_shared_cache_arm64e, or the A20 Pro's dyld_shared_cache_arm64e_x1.
 char g_cache_main[96] = "dyld_shared_cache_arm64e";
@@ -432,6 +438,7 @@ void map_cache_file(const char* host_path, bool first) {
          (unsigned long long)cm.addr, (unsigned long long)cm.size, cm.init_prot);
   }
   if (first) {
+    g_cache.arm64e_x1 = memcmp(hdr, "dyld_v1arm64ex1", 16) == 0;
     memcpy(g_cache.uuid, hdr + 0x58, 16);
     // dyldInCacheMH / dyldInCacheEntry (dyld_cache_header offsets 0x78/0x80, dyld-1378)
     g_cache.dyld_mh = rd<uint64_t>(hdr + 0x78);
@@ -485,6 +492,9 @@ void make_dynamic_region(const char* guest_dir) {
 // process's copy of the pages. A word that is neither the patch's nor the original's is
 // another cache: left alone.
 void restore_metal_compositor() {
+  // fwprep does not install the CPU compositor patches on arm64e_x1.
+  // The older offsets point into unrelated code there.
+  if (strcmp(g_cache_main, "dyld_shared_cache_arm64e") != 0) return;
   struct Word { uint64_t addr; uint32_t patched, original; };
   static const Word kWords[] = {
       {0x184301BB4, 0x140DBE09, 0xD503237F},  // AccelServer::renderer: b sw_renderer / pacibsp
@@ -1165,6 +1175,30 @@ void reserve_pacga_regions() {
   ILOG(kLoad, "pacga: %d stub regions beside %d code mappings", g_npacga_regions, g_nexec_maps);
 }
 
+// A single unsigned maximum in CoreServicesStore can cause millions of
+// SIGILLs while lsd builds its index. Reserve space near the x1 cache's
+// executable mappings for the sites that actually trap on this processor.
+// As with the other trampolines, keep the RX pages with the cache on exec.
+constexpr uint64_t kCsscBytes = 4 * vm::kPage;
+void reserve_cssc_regions() {
+  if (!g_cache.arm64e_x1) return;
+  for (int i = 0; i < g_nexec_maps; ++i) {
+    auto& r = g_cssc[i];
+    r.lo = 0;
+    r.used.store(0, std::memory_order_relaxed);
+    if (g_nro_ranges >= kMaxRoRanges) continue;
+    const auto map = g_exec_maps[i];
+    const auto addr = alloc_trampoline_near(map.lo, map.hi, kCsscBytes, 1ull << 27);
+    if (!addr) continue;
+    void* mem = mmap(reinterpret_cast<void*>(addr), kCsscBytes, PROT_READ | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mem == MAP_FAILED) continue;
+    vm::mark(addr, kCsscBytes, true);
+    g_ro_ranges[g_nro_ranges++] = {addr, addr + kCsscBytes};
+    r.lo = addr;
+  }
+}
+
 }  // namespace
 
 namespace {
@@ -1302,6 +1336,7 @@ void map_shared_cache(const char* guest_dir) {
   patch_cpu_reads(cpu_reads);
   patch_tsd_reads(dirfd(d), tsd_text);
   closedir(d);
+  reserve_cssc_regions();
   if (!g_cache_overflow && g_nro_ranges > 0) {
     std::sort(g_ro_ranges, g_ro_ranges + g_nro_ranges,
               [](const vm::Range& a, const vm::Range& b) { return a.lo < b.lo; });
@@ -1334,13 +1369,59 @@ void map_shared_cache(const char* guest_dir) {
        g_nro_ranges, g_nwr_maps, g_nwr_files);
 }
 
+namespace {
+struct UnlockStub {
+  ~UnlockStub() { g_stub_lock.clear(std::memory_order_release); }
+};
+
+CsscRegion* cssc_region(uint64_t site) {
+  if (!g_cache.arm64e_x1 || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return nullptr;
+  for (int i = 0; i < g_nexec_maps; ++i)
+    if (site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi)
+      return g_cssc[i].lo ? &g_cssc[i] : nullptr;
+  return nullptr;
+}
+}  // namespace
+
+void patch_cssc(uint64_t site, uint32_t insn) {
+  // Wait for repeated faults before dirtying a private copy of a code
+  // page. Collisions in this table only delay the optimization.
+  static std::atomic<uint64_t> recent[1024]{};
+  auto& entry = recent[((site >> 2) ^ (site >> 14)) & 1023];
+  uint64_t hit = entry.load(std::memory_order_relaxed);
+  if (hit != (site | 3)) {
+    entry.store((hit & ~3ull) == site ? hit + 1 : site, std::memory_order_relaxed);
+    return;
+  }
+  auto* r = cssc_region(site);
+  if (!r || g_stub_lock.test_and_set(std::memory_order_acquire)) return;
+  UnlockStub unlock;
+  if (*reinterpret_cast<const uint32_t*>(site) != insn) return;
+  const uint32_t used = r->used.load(std::memory_order_relaxed);
+  const uint64_t at = r->lo + used;
+  uint32_t stub[slice_ops::kCsscWords] = {}, branch;
+  const unsigned n = slice_ops::emit_cssc(stub, insn);
+  if (!n || n >= slice_ops::kCsscWords || used + sizeof stub > kCsscBytes ||
+      !encode_b(site, at, &branch) || !encode_b(at + 4 * n, site + 4, &stub[n])) return;
+  if (!vm::write_code(at, stub, sizeof stub, true)) return;
+  r->used.store(used + sizeof stub, std::memory_order_release);
+  vm::write_code(site, &branch, 4, true);
+}
+
+bool is_cssc_branch(uint64_t site, uint32_t insn) {
+  if ((insn & 0xfc000000u) != 0x14000000u) return false;
+  auto* r = cssc_region(site);
+  if (!r) return false;
+  const uint64_t target = site + (static_cast<int32_t>(insn << 6) >> 4);
+  const uint64_t offset = target - r->lo;
+  return offset < r->used.load(std::memory_order_acquire) && offset % (4 * slice_ops::kCsscWords) == 0;
+}
+
 void patch_pacga(uint64_t site, uint32_t insn) {
   if (!g_npacga_regions || (site >= g_corecrypto.lo && site < g_corecrypto.hi)) return;
   // A thread that finds another patching goes on trapping here until a later run.
-  if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return;
-  struct Unlock {
-    ~Unlock() { g_pacga_lock.clear(std::memory_order_release); }
-  } unlock;
+  if (g_stub_lock.test_and_set(std::memory_order_acquire)) return;
+  UnlockStub unlock;
   bool code = false;
   for (int i = 0; i < g_nexec_maps && !code; ++i)
     code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
@@ -1377,7 +1458,7 @@ bool is_pacga_branch(uint64_t site, uint32_t insn) {
 
 void reset_and_map_shared_cache(const char* guest_dir) {
   // One thread now: a lock another thread held at fork is no one's.
-  g_pacga_lock.clear();
+  g_stub_lock.clear();
   if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
       !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);

@@ -1185,6 +1185,30 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
+// The Duo names both panels under /product. The inner display (display1)
+// is the firmware default; --panel selects the smaller cover display
+// (display0) when folded. Match the single framebuffer and its digitizer
+// by the device tree's UUID. Keep the product's own shape on both panels.
+bool select_phone_panel(const Node& product) {
+  const Value* ids[2] = {};
+  for (int i : product.children) {
+    const Node& n = g_nodes[i];
+    if (n.name == "display0" || n.name == "display1")
+      ids[n.name.back() - '0'] = n.props.get("framebuffer-identifier");
+  }
+  if (!ids[0] || !ids[1]) return false;
+  const Value& id = *ids[kPanelWidth < identity::get().panel_width ? 0 : 1];
+  if (id.t != Value::kData || id.s.find('\0') != 36) return false;
+  Value uuid;
+  uuid.t = Value::kString;
+  uuid.s = id.s.substr(0, 36);
+  for (auto& n : g_nodes)
+    if (n.cls == "IOMobileFramebufferShim") set_prop(n.props, "IOMFBUUID", uuid);
+  if (int touch = hid_node_of(0x0d, 4); touch >= 0)
+    set_prop(g_nodes[touch].props, "displayUUID", uuid);
+  return true;
+}
+
 void sync_display_timing() {
   if (!g_panel_width && !g_panel_height && hostlink::g_refresh_hz <= 0) return;
   auto find_mut = [](Value& dict, const char* key) -> Value* {
@@ -1613,7 +1637,8 @@ void load() {
   if (product)
     if (const Value* v = product->props.get("island-notch-location"))
       g_native_island = v->s.find_first_not_of('\0') != std::string::npos;
-  if (product && identity::phone() && (g_dynamic_island || g_native_island)) {
+  const bool panels = product && identity::phone() && select_phone_panel(*product);
+  if (product && identity::phone() && !panels && (g_dynamic_island || g_native_island)) {
     // The screen's shape (UIKitServices' UISDisplayShape: the sensor region, the status bar
     // around it, the corners) follows /product's artwork-device-subtype and
     // display-corner-radius: the firmware's phone, or the iPhone 14's notch. Describe the island
@@ -2915,14 +2940,36 @@ struct Swap {
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
 
+constexpr uint32_t kB3A8 = 0x62336138;  // b3a8: BGR10_XR with a separate alpha plane
+
 bool valid_picture_layout(const iosurface::Props& lay) {
-  const uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
+  const uint64_t w = lay.width, h = lay.height;
+  if (!w || !h || w > 8192 || h > 8192 || lay.offset) return false;
+  // The Duo's compositor submits &b38, linearized to b3a8 by iosurface.
+  // The GPU presents the original surface. A panel reader scans only its
+  // opaque colour plane, using that plane's visible offset and row stride.
+  if (lay.pixel_format == kB3A8) {
+    if (lay.plane_count != 2) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto& p = lay.planes[i];
+      const uint64_t bpp = i ? 1 : 4;
+      if (p.width < w || p.height < h || p.bytes_per_element != bpp ||
+          p.element_width != 1 || p.element_height != 1 || p.bytes_per_row < w * bpp ||
+          p.base > p.offset || p.base > lay.alloc_size || p.size > lay.alloc_size - p.base)
+        return false;
+      const uint64_t end = p.base + p.size;
+      if (p.offset > end || w * bpp > end - p.offset ||
+          h - 1 > (end - p.offset - w * bpp) / p.bytes_per_row)
+        return false;
+    }
+    return true;
+  }
   const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
   const uint64_t bpp = rgba16f ? 8 : 4;
   const uint64_t row_bytes = uint64_t{w} * bpp;
   uint64_t tail_rows = 0;
-  return w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-         lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+  return (rgba16f || lay.bytes_per_element == 4) &&
+         lay.plane_count == 0 && lay.element_width == 1 && lay.element_height == 1 &&
          lay.bytes_per_row >= row_bytes &&
          !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
          tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
@@ -2948,7 +2995,10 @@ bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* p
     iosurface::unhold(surface_id);
     return false;
   }
-  *picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+  const bool xr10 = lay.pixel_format == kB3A8;
+  const uint64_t start = xr10 ? lay.planes[0].offset : 0;
+  const uint64_t stride = xr10 ? lay.planes[0].bytes_per_row : lay.bytes_per_row;
+  *picture = {static_cast<const uint8_t*>(base) + start, w, h, stride, rgba16f, xr10};
   return true;
 }
 

@@ -15,6 +15,77 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestIndicatorAssets(t *testing.T) {
+	root := t.TempDir()
+	put := func(path, data string) {
+		t.Helper()
+		path = filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, indicatorAssets)
+	wantAbsent := func() {
+		t.Helper()
+		if _, err := os.Lstat(link); !os.IsNotExist(err) {
+			t.Fatalf("unexpected indicator link: %v", err)
+		}
+	}
+	ensure := func() {
+		t.Helper()
+		if err := ensureIndicatorAssets(root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ensure() // Standard phone, no identity.
+	wantAbsent()
+	const identity = "System/Library/Caches/idroid/" + identityFile
+	put(identity, "machine=iPad14,1\n")
+	ensure()
+	wantAbsent()
+	put(identity, "machine=iPhone19,4\nboard=V68AP\n")
+	put(indicatorSource+"/cam_mic.plist", "indicators")
+	if err := ensureIndicatorAssets(root); err == nil {
+		t.Fatal("incomplete assets accepted")
+	}
+	wantAbsent()
+	put(indicatorSource+"/cam_mic.bin", "images")
+	put(indicatorSource+"/cam_mic_constraints.plist", "constraints")
+	ensure()
+	ensure() // Second boot.
+	if rel, err := os.Readlink(link); err != nil || filepath.IsAbs(rel) {
+		t.Fatalf("expected a relative asset link, got %q, %v", rel, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(link, "cam_mic.plist")); err != nil || string(data) != "indicators" {
+		t.Fatalf("cannot reach the original manifest: %q, %v", data, err)
+	}
+}
+
+func TestIndicatorAssetsKeepNative(t *testing.T) {
+	for _, path := range []string{indicatorAssets, exclaveLibrary + "/Frameworks/SILManagerComponent.framework/secureindicatorassets"} {
+		root := t.TempDir()
+		dir := filepath.Join(root, "System/Library/Caches/idroid")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, identityFile), []byte("machine=iPhone19,4\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureIndicatorAssets(root); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Readlink(filepath.Join(root, indicatorAssets)); err == nil {
+			t.Fatalf("shadowed native assets at %s", path)
+		}
+	}
+}
+
 func writeTestApp(t *testing.T, dir, bundleID, version string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {

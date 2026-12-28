@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,238 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestDuoCacheSelection(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	dir := t.TempDir()
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e_x1")
+	header := make([]byte, 0x100)
+	copy(header, "dyld_v1arm64ex1\x00")
+	check := func(b []byte, count int) {
+		t.Helper()
+		if err := os.WriteFile(main, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		selectCodePatches(dir)
+		if len(activePatches) != count {
+			t.Fatalf("selected %d patches, want %d", len(activePatches), count)
+		}
+	}
+	id, err := hex.DecodeString(duoCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(header[0x58:], id)
+	check(header, 1)
+	if p := activePatches[0]; p.addr != 0x184375944 || p.sum == "" || !slices.Equal(p.words, []uint32{0x8b001275}) {
+		t.Fatalf("unexpected display query patch: %+v", p)
+	}
+	check(header[:16], 0)
+	header[0x58] ^= 1
+	check(header, 0)
+	header[0x58] ^= 1
+	header[14] = '2'
+	check(header, 0)
+	header[14] = '1'
+	check(header, 1)
+	if err := os.Rename(main, main+".01"); err != nil {
+		t.Fatal(err)
+	}
+	selectCodePatches(dir)
+	if len(activePatches) != 0 {
+		t.Fatal("a subcache without a main file selected code patches")
+	}
+}
+
+func TestDuoInnerShape(t *testing.T) {
+	frame := make([]byte, 16)
+	coords := []uint32{24, 900, 96, 96}
+	for i, v := range coords {
+		le.PutUint32(frame[i*4:], math.Float32bits(float32(v)))
+	}
+	panel := &dtNode{props: []dtProp{
+		{name: "name", value: []byte("display1\x00")},
+		{name: "special-region-0-type", value: []byte("BlankableRR\x00")},
+		{name: "special-region-0-frame", value: frame},
+	}}
+	cover := &dtNode{props: []dtProp{{name: "name", value: []byte("display0\x00")}}}
+	product := &dtNode{props: []dtProp{{name: "name", value: []byte("product\x00")}}, children: []*dtNode{cover, panel}}
+	tree := &dtNode{children: []*dtNode{product}}
+	p, err := duoInnerShape(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.addr != 0x228bdd6ac || len(p.words) != 8 || p.cpuSubcache != ".38" || !p.always || len(p.sum) != 64 {
+		t.Fatalf("unexpected inner screen patch: %+v", p)
+	}
+	for i, reg := range []uint32{12, 10, 11, 9} {
+		if p.words[2*i] != 0x52800008|coords[i]<<5 || p.words[2*i+1] != 0x1e630100|reg {
+			t.Fatalf("incorrect coordinate %d: %#x", i, p.words[2*i:2*i+2])
+		}
+	}
+	for _, v := range []float32{-1, 1.5, 1e6, float32(math.Inf(1)), float32(math.NaN()), 1800} {
+		le.PutUint32(frame, math.Float32bits(v))
+		if _, err := duoInnerShape(tree); err == nil {
+			t.Fatalf("accepted invalid x coordinate %v", v)
+		}
+	}
+	le.PutUint32(frame, math.Float32bits(float32(coords[0])))
+	for _, bad := range [][]byte{frame[:12], make([]byte, 16)} {
+		panel.props[2].value = bad
+		if _, err := duoInnerShape(tree); err == nil {
+			t.Fatal("accepted missing or empty rectangle")
+		}
+	}
+	panel.props[2].value = frame
+	panel.props[1].value = []byte("Fold")
+	if _, err := duoInnerShape(tree); err == nil {
+		t.Fatal("accepted hinge as a camera cutout")
+	}
+	product.children = []*dtNode{cover}
+	if _, err := duoInnerShape(tree); err == nil {
+		t.Fatal("used the cover for the inner display")
+	}
+}
+
+func TestDuoShapeOverlay(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS", iosCacheDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	main := filepath.Join(dir, x1CacheName)
+	write := func(name string, b []byte) {
+		t.Helper()
+		if err := os.WriteFile(name, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hdr := make([]byte, 0x100)
+	copy(hdr, x1CacheMagic)
+	write(main, hdr)
+	if err := saveDuoScreenShape(root); err != nil {
+		t.Fatal("unrecognized x1 requested a device tree:", err)
+	}
+	id, _ := hex.DecodeString(duoCacheUUID)
+	copy(hdr[0x58:], id)
+	write(main, hdr)
+	path := filepath.Join(dir, alwaysFile)
+	write(path, []byte("uuid "+duoCacheUUID+"\nend\n"))
+	if err := saveDuoScreenShape(root); err == nil {
+		t.Fatal("accepted a missing device tree")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("kept an unchecked overlay after losing the device tree")
+	}
+	// Synthetic executable mapping. Only the private overlay should change.
+	b := patchCacheFile(0x48)
+	le.PutUint32(b[0x40+28:], 5)
+	p := codePatch{addr: 0x10040, cpuSubcache: ".38", always: true, words: []uint32{1, 2, 3, 4, 5, 6, 7, 8}}
+	sum := sha256.Sum256(b[0x1040:0x1060])
+	p.sum = hex.EncodeToString(sum[:])
+	write(main+".38", b)
+	apply := func() error { return saveOverlayFile(main, dir, duoCacheUUID, alwaysFile, []codePatch{p}) }
+	for range 2 {
+		if err := apply(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := os.ReadFile(main + ".38"); err != nil || !bytes.Equal(got, b) {
+		t.Fatalf("overlay changed the cache: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !strings.HasPrefix(string(got), "uuid "+duoCacheUUID+"\n") ||
+		!strings.HasSuffix(string(got), "1005c 00000008\nend\n") {
+		t.Fatalf("bad overlay %q: %v", got, err)
+	}
+	b[0x1048] ^= 1
+	write(main+".38", b)
+	if apply() == nil {
+		t.Fatal("accepted a target with a different digest")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("left an obsolete overlay after failed validation")
+	}
+}
+
+func TestDuoCacheUpgrade(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
+	for _, d := range []string{dir, filepath.Dir(stamp)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(path string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := filepath.Join(root, "private/var/mobile/Containers/Data/InternalDaemon/lsd/Library/Caches")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	user := filepath.Join(cache, "com.apple.LaunchServices-1.csstore")
+	system := filepath.Join(cache, "SystemDataOnly-com.apple.LaunchServices-1.csstore")
+	keep := filepath.Join(cache, "com.apple.LaunchServices-other.plist")
+	for _, path := range []string{user, system, keep} {
+		write(path, []byte("original"))
+	}
+	previous := "x1-3-" + phoneCachePatchVersion
+	write(stamp, []byte(previous))
+	main := filepath.Join(dir, x1CacheName)
+	b := patchCacheFile(0x48)
+	copy(b, x1CacheMagic)
+	// Move the synthetic mapping table past the header's UUID.
+	copy(b[0x100:], b[0x40:0x80])
+	le.PutUint32(b[0x10:], 0x100)
+	id, err := hex.DecodeString(duoCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(b[0x58:], id)
+	p := patchesByCache[duoCacheUUID][0]
+	le.PutUint64(b[0x100:], p.addr-0x40)
+	write(main, b)
+	if err := refreshCachePatches(root); err == nil {
+		t.Fatal("accepted an unexpected display instruction")
+	}
+	if got, err := os.ReadFile(stamp); err != nil || string(got) != previous {
+		t.Fatalf("failed upgrade changed the stamp: %q, %v", got, err)
+	}
+	if _, err := os.Stat(user); err != nil {
+		t.Fatalf("failed patch discarded the index: %v", err)
+	}
+	le.PutUint32(b[0x1040:], p.words[0]) // Already patched on a computer.
+	write(main, b)
+	if err := refreshCachePatches(root); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(stamp); err != nil || string(got) != "x1-4-"+phoneCachePatchVersion {
+		t.Fatalf("unexpected Duo stamp: %q, %v", got, err)
+	}
+	for _, path := range []string{user, system} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("stale architecture index %s: %v", path, err)
+		}
+		write(path, []byte("rebuilt"))
+	}
+	for _, version := range []string{phoneCachePatchVersion, "phone-old\n"} {
+		write(stamp, []byte("x1-4-"+version))
+		if err := refreshCachePatches(root); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{user, system, keep} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("unexpected removal of %s: %v", path, err)
+			}
+		}
+	}
+}
 
 func TestPlainX1(t *testing.T) {
 	for w, want := range map[uint32]uint32{

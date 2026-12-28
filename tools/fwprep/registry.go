@@ -451,7 +451,8 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	if strings.HasPrefix(cstr(m), "iPad") {
 		deviceFills, deviceAdded = padFills, doubleScaleAdded()
 	}
-	if cstr(m) == "iPhone19,4" {
+	duo := cstr(m) == "iPhone19,4"
+	if duo {
 		deviceFills, deviceAdded = duoFills, phoneAdded
 	}
 	homeView := cstr(m) == "HomeAccessory17,1"
@@ -644,7 +645,24 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	drop(tree, "baseband")
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
-	if tv {
+	// A Duo boot drives one panel through disp0. IOMobileFramebuffer counts
+	// the display subsystems under arm-io and waits 30 seconds for a service
+	// for each. Keep both /product/displayN descriptions for panel selection,
+	// but don't advertise a second pipe or an external port without a driver.
+	if duo {
+		drop(tree, "dispsec")
+		drop(tree, "dispext0")
+		// Each boot has one integrated display. SpringBoard's single-display
+		// policy assigns primary content only to surface type 0. With the
+		// foldable's types 1 and 2 an auxiliary window intercepts touches.
+		if product := find(tree, "product"); product != nil {
+			for _, panel := range product.children {
+				if panel.name == "display0" || panel.name == "display1" {
+					panel.props.set("surface-type", vData(u32(0)))
+				}
+			}
+		}
+	} else if tv {
 		drop(tree, "dispext0")
 	}
 	disp0 := find(tree, "disp0")
@@ -685,7 +703,7 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		// The Duo uses per-panel brightness values. Publishing our single
 		// virtual backlight makes CoreBrightness send floatValue to an array
 		// and terminates backboardd before the first interactive frame.
-		if lcd(dt) || (strings.HasPrefix(cstr(m), "iPhone") && cstr(m) != "iPhone19,4") {
+		if lcd(dt) || (strings.HasPrefix(cstr(m), "iPhone") && !duo) {
 			node.children = append(node.children, backlightService(node, id))
 		}
 	}
@@ -1121,7 +1139,7 @@ func stampFor(dt *dtNode) string {
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
 	} else if cstr(m) == "iPhone19,4" {
-		return "duo-1\n"
+		return "duo-3\n"
 	} else if cstr(m) == "HomeAccessory17,1" {
 		return "homeview-3\n"
 	} else if cstr(m) == "AppleTV14,1" {

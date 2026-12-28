@@ -164,7 +164,9 @@ plain_forms::Lacks lacks() {
 bool rewrite_page(uint64_t pc) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  // x1 also needs plain ADDPT and SUBPT in executables on hosts with
+  // hardware PAuth and RCpc. Otherwise each run takes another SIGILL.
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !loader::g_cache.arm64e_x1) return false;
   Hold hold(g_ranges_lock);
   if (!g_ranges.contains(pc)) return false;
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
@@ -190,7 +192,7 @@ bool rewrite_page(uint64_t pc) {
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !loader::g_cache.arm64e_x1) return false;
   Hold hold(g_ranges_lock);
   uint32_t insn = 0;
   return g_ranges.contains(pc) && trap::copy_in(&insn, pc, sizeof insn) && plain_forms::is_plain(insn);
@@ -488,6 +490,7 @@ bool emulate(ucontext_t* uc) {
   }
   // Another thread may have rewritten a shared-cache PACGA or SoftPacga UDF to its stub after this thread trapped.
   if (pacga_stubs() && loader::is_pacga_branch(m.pc, insn)) return true;
+  if ((insn & 0xfc000000u) == 0x14000000u && loader::is_cssc_branch(m.pc, insn)) return true;
   // DIT (Armv8.4) only bounds the timing of data-processing instructions, not their results:
   // corecrypto's timingsafe_enable_if_supported and _restore set and clear it around every digest,
   // without asking first, as every Apple Silicon core has it. Without it, DIT reads as clear and a
@@ -614,6 +617,7 @@ bool emulate(ucontext_t* uc) {
       // ctz counts the trailing zero bits of its source, cnt the bits that are set, and
       // abs takes the absolute value of it; the 32-bit ones write a 32-bit result.
       const uint32_t op = slice_ops::opcode(insn);
+      if (op == 6 || op == 7) loader::patch_cssc(m.pc, insn);
       const unsigned rn = slice_ops::source(insn);
       const unsigned rd = slice_ops::result(insn);
       const uint64_t src = rn == 31 ? 0 : m.regs[rn];
@@ -646,9 +650,11 @@ bool emulate(ucontext_t* uc) {
         const unsigned rm = (insn >> 16) & 31;
         const unsigned rn = (insn >> 5) & 31;
         const unsigned rd = insn & 31;
-        const uint64_t a = rn == 31 ? m.sp : m.regs[rn];
-        const uint64_t b = rm == 31 ? m.sp : m.regs[rm];
+        // CSSC operands use WZR/XZR for register 31.
+        const uint64_t a = rn == 31 ? 0 : m.regs[rn];
+        const uint64_t b = rm == 31 ? 0 : m.regs[rm];
         const uint64_t result = slice_ops::cssc_minmax(op, a, b, (insn & 0x80000000u) != 0);
+        loader::patch_cssc(m.pc, insn);
         if (rd != 31) m.regs[rd] = result;
         g_last_detail = result;
         m.pc += 4;
@@ -685,30 +691,19 @@ bool emulate(ucontext_t* uc) {
       // the bit 31 of the instruction says whether the compare is of the whole register.
       const unsigned rn = (insn >> 5) & 31;
       const unsigned rd = insn & 31;
-      const uint64_t value = rn == 31 ? m.sp : m.regs[rn];
+      const uint64_t value = rn == 31 ? 0 : m.regs[rn];
       const uint64_t result = slice_ops::cssc_minmax_imm(insn, value);
+      loader::patch_cssc(m.pc, insn);
       if (rd != 31) m.regs[rd] = result;
       g_last_detail = result;
       m.pc += 4;
       return true;
     }
   }
-  // The MTE instructions (FEAT_MTE): the guest's memory carries no tags here, and a host
-  // without MTE would die of them (SIGILL) instead of doing them. The tags are the
-  // guest's own (like its address keys, which are off as well), so the instructions that
-  // read or write them are no-ops. Their encodings come from the compiler:
-  // stg x3,[x4] = 0xd9200883, ldg x5,[x6] = 0xd96000c5, stzg = 0xd960096a, stz2g = 0xd9e009ac.
-  if ((insn & 0xff000000u) == 0xd9000000u) {
-    m.pc += 4;
-    return true;
-  }
-  // IRG (insert a random tag): irg x0,x1,x2 = 0x9ac21020, op 4 of the 0x9ac0 family.
-  if ((insn & 0xffe00000u) == 0x9ac00000u && ((insn >> 10) & 0x3fu) == 4) {
-    m.pc += 4;
-    return true;
-  }
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_rcpc2 && !g_sha3 && !g_sha512) return false;
-  if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  // plain_form above already handled tag operations. Leave loads and
+  // stores with the same high byte to the RCpc2 decoder below.
+  // Even a host with every listed HWCAP can race an x1 page rewrite.
+  // Let such traps reach rewritten_meanwhile below.
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if ((g_sha3 || g_sha512) && (insn & 0xff000000u) == 0xce000000u)

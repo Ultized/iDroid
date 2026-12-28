@@ -15,6 +15,10 @@
 #include "../../kernel/ipc.cpp"
 #include "../../kernel/mig.cpp"
 
+namespace idroid::loader {
+SharedCache g_cache;
+}
+
 // No guest signal-entry wrapper is needed by these native host threads.
 namespace idroid {
 bool thread_ending() { return false; }

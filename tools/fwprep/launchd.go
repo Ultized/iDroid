@@ -1209,6 +1209,12 @@ func jobCmd(args []string) (result error) {
 		return errors.Join(err, ensureOwnJobs(*root))
 	}
 	if !isWatch(*root) {
+		if err := ensureIndicatorAssets(*root); err != nil {
+			return errors.Join(fmt.Errorf("secure indicator assets: %w", err), ensureOwnJobs(*root))
+		}
+		if err := saveDuoScreenShape(*root); err != nil {
+			return errors.Join(fmt.Errorf("Duo screen shape: %w", err), ensureOwnJobs(*root))
+		}
 		// Wi-Fi registration can retry next boot. A damaged preferences
 		// file must not prevent DNS registration or the CPU overlay refresh.
 		if err := syncWifiService(*root, true); err != nil {

@@ -26,6 +26,7 @@ HARNESS = r'''
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -99,6 +100,10 @@ struct SurfaceBlock {
 };
 
 struct Host {
+  // Keep idle-cache tests independent of the test machine's /proc/meminfo.
+  bool memory_tight = false;
+  bool host_memory_tight() const { return memory_tight; }
+
   struct BlockReturn {
     Client* owner;
     uint64_t seqno, offset, bytes;
@@ -219,6 +224,26 @@ struct Host {
 };
 
 int main() {
+  // Under pressure only the latest presented surface stays warm.
+  {
+    auto host = std::make_unique<Host>();
+    const auto now = std::chrono::steady_clock::now();
+    for (uint32_t id = 1; id <= 3; ++id) {
+      auto& b = host->surfaces_[id];
+      b.surface = id;
+      b.idle = true;
+      b.presented = id != 3;
+      b.idle_short = !b.presented;
+      b.idle_since = now - std::chrono::milliseconds(4 - id);
+    }
+    host->idle_surfaces_ = 3;
+    host->idle_short_surfaces_ = 1;
+    assert(host->collect_idle_evictions_locked(2, 8192, now, true).empty());
+    host->memory_tight = true;
+    auto evicted = host->collect_idle_evictions_locked(2, 8192, now, true);
+    assert(evicted.size() == 2 && host->surfaces_.at(2).idle);
+    assert(host->idle_surfaces_ == 1 && host->idle_short_surfaces_ == 0);
+  }
   // A delayed release must not keep the compositor from submitting a new
   // frame out of spare space. Expiry never makes the pending range reusable.
   {

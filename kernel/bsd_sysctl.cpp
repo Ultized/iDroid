@@ -28,6 +28,7 @@
 #include "panel_clients.h"
 #include "loader.h"
 #include "log.h"
+#include "macho.h"
 #include "path.h"
 #include "proc.h"
 #include "sensors.h"
@@ -233,7 +234,7 @@ const Entry kEntries[] = {
     {"hw.logicalcpu", {0}, [] { return i32(ncpu()); }},
     {"hw.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
     {"hw.cputype", {0}, [] { return i32(0x0100000C); }},
-    {"hw.cpusubtype", {0}, [] { return i32(2); }},
+    {"hw.cpusubtype", {0}, [] { return i32(loader::g_cache.cpu_subtype()); }},
     {"hw.cpu64bit_capable", {0}, [] { return i32(1); }},
     {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(loader::is_macos() ? 0x1b588bb3u : 0xda33d83du)); }},
     {"hw.cpusubfamily", {0}, [] { return i32(2); }},
@@ -401,7 +402,33 @@ constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dy
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
+constexpr int kGradeCpuTypeOid = 0x1ff6;
+constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+
+// XNU bsd/kern/kern_sysctl.c: kern.grade_cputype takes a Mach-O CPU type
+// and subtype in newp and returns an int in oldp. libdyld asks about the
+// slice in /usr/lib/dyld. A zero grade drops x1 from the list of runnable
+// architectures and LaunchServices refuses even the built-in applications.
+Sys grade_cputype(const uint64_t* a) {
+  uint32_t arch[2];
+  if (!a[4] || a[5] < sizeof arch) return Sys::fail(d::EINVAL_);
+  if (!copy_in(arch, a[4], sizeof arch)) return Sys::fail(d::EFAULT_);
+  // Relative preference in the firmware's runnable architecture list.
+  // The top byte contains Mach-O capability bits, not the CPU subtype.
+  int32_t grade = 0;
+  if (arch[0] == macho::kCpuTypeArm64) {
+    switch (arch[1] & 0x00ffffff) {
+      case 12: if (loader::g_cache.arm64e_x1) grade = 4; break;  // arm64e.x1
+      case 2: grade = 3; break;                                 // arm64e
+      case 3: if (loader::g_cache.arm64e_x1) grade = 2; break;   // arm64.x1
+      case 0: grade = 1; break;                                 // arm64
+    }
+  }
+  const sysctl_detail::Piece reply{&grade, sizeof grade};
+  int err = sysctl_detail::write_pieces(a[2], a[3], &reply, 1, copy_in, copy_out);
+  return err ? Sys::fail(err) : Sys::ok();
+}
 
 Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
   if (newp) return Sys::fail(d::EPERM_);
@@ -844,6 +871,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
       return reply_oid(&kProcCpuType, sizeof kProcCpuType);
     }
+    if (nl == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, nl))
+      return reply_oid(&kGradeCpuTypeOid, sizeof kGradeCpuTypeOid);
     if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
       return reply_oid(kIfCountOid, sizeof kIfCountOid);
     }
@@ -903,6 +932,7 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     return oid_meta(name[1], name + 2, n - 2, a[2], a[3]);
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
   if (n == 1 && name[0] == kDns4Oid) return dns4(a);
+  if (n == 1 && name[0] == kGradeCpuTypeOid) return grade_cputype(a);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] == kMotionOid) return motion_value(a);
@@ -959,6 +989,8 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a) {
     return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
   if (a[1] == sizeof(kDns4Name) - 1 && !memcmp(nm, kDns4Name, a[1])) return dns4(a);
+  if (nlen == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, nlen))
+    return grade_cputype(a);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   if (a[1] == sizeof(kMotionName) - 1 && !memcmp(nm, kMotionName, a[1])) return motion_value(a);

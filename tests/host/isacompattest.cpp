@@ -2,6 +2,7 @@
 
 // Host test of software ARM64 instruction emulation in kernel/isa_compat.cpp
 // outside FEAT_LRCPC2 (which rcpc2test covers separately):
+// - x1 executable rewrite, CSSC scalar min/max, CTZ, CNT and flags
 // - HWCAP / HWCAP2 gating via -Wl,--wrap=getauxval
 // - FJCVTZS (jscvt): exact/inexact, -0.0, NaN, +/-Inf, shift/range boundaries,
 //   subnormal + FPCR.FZ, FPCR.AH/FIZ refusal, trapping exceptions, XZR, NZCV flags
@@ -31,6 +32,7 @@
 
 #include "../../kernel/isa_compat.h"
 #include "../../kernel/loader.h"
+#include "../../kernel/slice_ops.h"
 #include "../../kernel/pacga.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/trap.h"
@@ -96,10 +98,16 @@ void logf(const char* fmt, ...) {
 }
 
 namespace vm {
-bool write_code(uint64_t, const void*, size_t, bool) { return false; }
+static uint64_t test_site;
+bool write_code(uint64_t site, const void* src, size_t n, bool) {
+  if (!test_site || site != test_site || n != 8) return false;
+  memcpy(reinterpret_cast<void*>(site), src, n);
+  return true;
+}
 }  // namespace vm
 
 namespace loader {
+SharedCache g_cache;
 static uint64_t last_pacga_site = 0;
 static uint32_t last_pacga_insn = 0;
 void patch_pacga(uint64_t site, uint32_t insn) {
@@ -107,6 +115,8 @@ void patch_pacga(uint64_t site, uint32_t insn) {
   last_pacga_insn = insn;
 }
 bool is_pacga_branch(uint64_t, uint32_t) { return false; }
+void patch_cssc(uint64_t, uint32_t) {}
+bool is_cssc_branch(uint64_t, uint32_t) { return false; }
 }  // namespace loader
 
 namespace trap {
@@ -568,6 +578,134 @@ static void test_ldapr(uint32_t* slot, uint8_t* guest) {
   check(!run_insn(slot, uc, enc_ldapr(3, 10, 11)), "ldapr: out-of-guest rejected");
 }
 
+// A synthetic executable with a two-word code section. The first trap
+// rewrites both words even if PAuth and RCpc are available.
+static void test_x1_page(uint8_t* guest) {
+  set_hwcaps(~0ul, ~0ul);
+  const uint64_t addr = reinterpret_cast<uint64_t>(guest);
+  uint32_t header[8 + 38] = {0xfeedfacf, 0x0100000c, 12, 2, 1, 152};
+  auto* seg = header + 8;
+  seg[0] = 0x19;
+  seg[1] = 152;
+  seg[8] = seg[12] = 4096;
+  seg[16] = 1;
+  auto* sec = seg + 18;
+  sec[8] = 512;
+  sec[10] = 8;
+  sec[16] = 0x80000400;
+  memcpy(guest, header, sizeof header);
+  auto* code = reinterpret_cast<uint32_t*>(guest + 512);
+  code[1] = 0xda032441;  // subpt x1, x2, x3, lsl #1
+  vm::test_site = addr + 512;
+  loader::g_cache.arm64e_x1 = true;
+  isa_compat::note_image(addr, 4096);
+  ucontext_t uc{};
+  check(run_insn(code, uc, 0x9a032041) && uc.uc_mcontext.pc == vm::test_site &&
+        code[0] == 0x8b030041 && code[1] == 0xcb030441, "x1: rewrite ADDPT and SUBPT on first trap");
+  check(isa_compat::emulate(&uc) && uc.uc_mcontext.pc == vm::test_site,
+        "x1: retry a trap that raced the page rewrite");
+  isa_compat::forget_all();
+  loader::g_cache.arm64e_x1 = false;
+  vm::test_site = 0;
+}
+
+static void test_cssc_zero(uint32_t* slot) {
+  set_hwcaps(0, 0);
+  ucontext_t uc{};
+  auto& m = uc.uc_mcontext;
+  m.sp = 0x12345670;
+  m.regs[1] = ~0ull;
+  m.regs[10] = 9;
+  // Assembled with clang -march=armv9-a+cssc.
+  check(run_insn(slot, uc, 0x1ac163e0) && m.regs[0] == 0, "CSSC: smax w0, wzr, w1");
+  check(run_insn(slot, uc, 0x9adf6549) && m.regs[9] == 9, "CSSC: umax x9, x10, xzr");
+  check(run_insn(slot, uc, 0x11c403e0) && m.regs[0] == 0, "CSSC: umax w0, wzr, #0");
+}
+
+// Execute each generated sequence with both source aliases and a separate
+// destination. Keep a copy of each operand in x9/x10 (the possible scratch
+// registers) and put canaries at both ends of the Darwin red zone.
+static void test_cssc_stubs() {
+  constexpr uint32_t before[] = {
+      0xd503245f, 0xaa0003e9, 0xaa0103ea,  // bti c; mov x9, x0; mov x10, x1
+      0x4e080c00, 0x4e181c20,  // dup v0.2d, x0; mov v0.d[1], x1
+      0xf81803e0, 0xf81f83e1, 0xd51b4202,  // stur at sp-128 and sp-8; msr nzcv, x2
+  };
+  constexpr uint32_t after[] = {
+      0xd53b4204, 0xf85803e5, 0xf85f83e6,  // mrs x4, nzcv; ldur x5 and x6
+      0x3c838060,  // stur q0, [x3, #56]
+      0xa9000460, 0xa9012869, 0xa9021464, 0xf9001866, 0xd65f03c0,  // store to x3; ret
+  };
+  constexpr size_t stride = sizeof before + 4 * slice_ops::kCsscWords + sizeof after;
+  constexpr size_t bytes = 2 * 3 * (4 + 4 * 256 + 2 + 3) * stride;
+  auto* block = static_cast<uint8_t*>(mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                          MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+  if (block == MAP_FAILED) fatal("CSSC test mapping");
+  constexpr uint64_t values[] = {0, 1, 0x80000000, 0x7fffffff, 0x100000003, 1ull << 63, ~0ull};
+  using Fn = void (*)(uint64_t, uint64_t, uint64_t, uint64_t*);
+  bool ok = true;
+  for (bool run : {false, true}) {
+    auto* p = block;
+    auto test = [&](uint32_t word, auto expected) {
+      if (!run) {
+        memcpy(p, before, sizeof before);
+        auto* stub = reinterpret_cast<uint32_t*>(p + sizeof before);
+        unsigned n = slice_ops::emit_cssc(stub, word);
+        if (!n || n >= slice_ops::kCsscWords) fatal("CSSC test stub");
+        stub[n] = 0x14000000u | (slice_ops::kCsscWords - n);
+        memcpy(p + stride - sizeof after, after, sizeof after);
+      } else {
+        auto fn = reinterpret_cast<Fn>(p);
+        for (auto a : values) for (auto b : values) {
+          for (uint64_t flags = 0; flags < 16; ++flags) {
+            uint64_t out[9] = {}, want[9] = {a, b, a, b, flags << 28, a, b, a, b};
+            const unsigned rd = slice_ops::result(word);
+            want[rd == 9 ? 2 : rd] = expected(a, b);
+            fn(a, b, flags << 28, out);
+            ok &= !memcmp(out, want, sizeof want);
+          }
+        }
+      }
+      p += stride;
+    };
+    for (uint32_t sf : {0u, 0x80000000u}) {
+      for (unsigned rd : {0u, 1u, 9u}) {
+        test(sf | 0x5ac01800u | rd, [=](uint64_t a, uint64_t) {
+          return sf ? slice_ops::ctz64(a) : slice_ops::ctz32(a);
+        });
+        test(sf | 0x5ac01c00u | rd, [=](uint64_t a, uint64_t) {
+          return sf ? slice_ops::cnt64(a) : slice_ops::cnt32(a);
+        });
+        test(sf | 0x1ac163e0u | rd, [=](uint64_t, uint64_t b) {
+          return slice_ops::cssc_minmax(24, 0, b, sf != 0);
+        });
+        test(sf | 0x1adf6400u | rd, [=](uint64_t a, uint64_t) {
+          return slice_ops::cssc_minmax(25, a, 0, sf != 0);
+        });
+        test(sf | 0x11c403e0u | rd, [](uint64_t, uint64_t) { return 0; });
+        for (unsigned op = 24; op < 28; ++op) {
+          test(sf | 0x1ac10000u | (op << 10) | rd, [=](uint64_t a, uint64_t b) {
+            return slice_ops::cssc_minmax(op, a, b, sf != 0);
+          });
+          for (unsigned imm = 0; imm < 256; ++imm) {
+            const auto w = sf | 0x11c00000u | ((op - 24) << 18) | (imm << 10) | rd;
+            test(w, [=](uint64_t a, uint64_t) { return slice_ops::cssc_minmax_imm(w, a); });
+          }
+        }
+      }
+    }
+    if (!run) {
+      __builtin___clear_cache(reinterpret_cast<char*>(block), reinterpret_cast<char*>(p));
+      if (mprotect(block, bytes, PROT_READ | PROT_EXEC)) fatal("CSSC test executable mapping");
+    }
+  }
+  munmap(block, bytes);
+  check(ok, "CSSC: result, scratch registers, q0, NZCV and red zone");
+  uint32_t stub[slice_ops::kCsscWords];
+  check(!slice_ops::emit_cssc(stub, 0x9ac10800) && !slice_ops::emit_cssc(stub, 0x9ac1601f),
+        "CSSC: unrelated operation or discarded destination stays on the fallback path");
+}
+
 int main() {
   struct sigaction sa{};
   sa.sa_sigaction = fault_handler;
@@ -578,6 +716,7 @@ int main() {
   uint8_t* guest = map_guest_region(2 * 4096);
   auto* slot = reinterpret_cast<uint32_t*>(guest + 4096);
 
+  test_x1_page(guest);
   test_hwcap_gating(slot);
   test_jscvt(slot);
   test_frintts(slot);
@@ -585,6 +724,8 @@ int main() {
   test_dit_sb_and_counters(slot);
   test_pacga(slot);
   test_ldapr(slot, guest);
+  test_cssc_zero(slot);
+  test_cssc_stubs();
 
   if (failures) {
     fprintf(stderr, "%d failure(s)\n", failures);

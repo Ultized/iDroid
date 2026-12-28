@@ -2055,6 +2055,21 @@ int main() {
   r = call(B_connect, {static_cast<uint64_t>(client), G(kAddr), 16});
   check("connect to the listener", r.err == 0);
   *P<uint32_t>(kLen) = 16;
+  // The APK uses the cancellable path. Check its syscall and flags before
+  // consuming the same connection via the ordinary libc path below.
+  {
+    uint32_t flags = pthread_cancel::kInitialFlags;
+    pthread_cancel::g_cancel_syscall = [](const uint32_t*, long num, long fd, long addr, long len,
+                                          long options, long, long) -> long {
+      return num == SYS_accept4 && fd >= 0 && addr && len && options == 0 ? -EINTR : -EINVAL;
+    };
+    {
+      pthread_cancel::CancelPointGuard guard(&flags);
+      r = call(B_accept, {static_cast<uint64_t>(listener), G(kPeer), G(kLen)});
+    }
+    pthread_cancel::g_cancel_syscall = nullptr;
+    check("cancellable accept uses accept4 with no flags", r.err == darwin::EINTR_);
+  }
   r = call(B_accept, {static_cast<uint64_t>(listener), G(kPeer), G(kLen)});
   int server = static_cast<int>(r.v0);
   check("accept", r.err == 0 && server >= 0);

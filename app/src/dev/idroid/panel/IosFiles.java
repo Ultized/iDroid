@@ -46,7 +46,11 @@ import java.util.Locale;
  */
 public final class IosFiles extends DocumentsProvider {
     private static final String TAG = "iDroid";
-    static final String AUTHORITY = "dev.idroid.panel.files";
+    // The Java package stays the same in variants with a different application ID.
+    // notifyChange must address the provider registered for this installation.
+    static String authority(Context context) {
+        return context.getPackageName() + ".files";
+    }
 
     private static final String FILES = "files", MOBILE = "mobile";
     private static final String DOWNLOADS = "downloads";
@@ -134,7 +138,7 @@ public final class IosFiles extends DocumentsProvider {
      * with its Files app's storage, and Android keeps the list it read last.
      */
     static void rootsChanged(Context c) {
-        c.getContentResolver().notifyChange(DocumentsContract.buildRootsUri(AUTHORITY), null, false);
+        c.getContentResolver().notifyChange(DocumentsContract.buildRootsUri(authority(c)), null, false);
     }
 
     /** What queryRoots would list now, to tell when it changes (SendToAndroid looks). */
@@ -182,7 +186,7 @@ public final class IosFiles extends DocumentsProvider {
         File downloads = macDownloads(ctx);
         if (downloads != null) addRoot(c, Device.MAC, DOWNLOADS, R.string.files_mac_downloads,
                 R.string.files_mac_downloads_summary, downloads);
-        c.setNotificationUri(ctx.getContentResolver(), DocumentsContract.buildRootsUri(AUTHORITY));
+        c.setNotificationUri(ctx.getContentResolver(), DocumentsContract.buildRootsUri(authority(ctx)));
         return c;
     }
 
@@ -222,7 +226,7 @@ public final class IosFiles extends DocumentsProvider {
             addDocument(c, id(parentId, f.getName()), f);
         }
         c.setNotificationUri(getContext().getContentResolver(),
-                DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentId));
+                DocumentsContract.buildChildDocumentsUri(authority(getContext()), parentId));
         return c;
     }
 
@@ -461,7 +465,7 @@ public final class IosFiles extends DocumentsProvider {
 
     private void changed(String parentId) {
         Context c = getContext();
-        Uri uri = DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentId);
+        Uri uri = DocumentsContract.buildChildDocumentsUri(authority(c), parentId);
         c.getContentResolver().notifyChange(uri, null, false);
     }
 }

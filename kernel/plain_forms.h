@@ -99,7 +99,11 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
   // nops (a host without MTE would die of them). The encodings come from the compiler:
   // stg = 0xd9200883, ldg = 0xd96000c5, stzg = 0xd960096a, stz2g = 0xd9e009ac,
   // irg = 0x9ac21020 (op 4 of the 0x9ac0 family).
-  if ((w & 0xff000000u) == 0xd9000000u) return 0xd503201fu;
+  // The same high byte also covers 64-bit LDAPUR and STLUR. The
+  // tag load/store encodings have bit 21 set and either an addressing
+  // mode in bits 11:10 or LDG's opcode in bits 23:22.
+  if ((w & 0xff200000u) == 0xd9200000u && ((w & 0xc00u) || (w & 0xc00000u) == 0x400000u))
+    return 0xd503201fu;
   if ((w & 0xffe00000u) == 0x9ac00000u && ((w >> 10) & 0x3fu) == 4) return 0xd503201fu;
   if (lacks.address_pac) {
     // RETAA and RETAB, and the slice's RETAASPPCR and RETABSPPCR: they authenticate the

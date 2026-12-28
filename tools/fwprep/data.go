@@ -20,6 +20,54 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	indicatorSource = "System/Library/PrivateFrameworks/SILManager.framework"
+	exclaveLibrary  = "private/preboot/Cryptexes/ExclaveOS/System/ExclaveKit/System/Library"
+	indicatorAssets = exclaveLibrary + "/PrivateFrameworks/SILManagerAssets.framework"
+)
+
+// On the Duo (24C69), SILManager looks only in the ExclaveOS cryptex. Without
+// a manifest, QuartzCore rejects Camera on SpringBoard's first commit. Use
+// the assets shipped in the same system's SILManager when neither native
+// location is present. Keep the link relative so the root can move.
+func ensureIndicatorAssets(root string) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	b, err := r.ReadFile("System/Library/Caches/idroid/" + identityFile)
+	if os.IsNotExist(err) || err == nil && !strings.HasPrefix(string(b), "machine=iPhone19,4\n") {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, path := range []string{indicatorAssets, exclaveLibrary + "/Frameworks/SILManagerComponent.framework/secureindicatorassets"} {
+		if _, err := r.Lstat(path); !os.IsNotExist(err) {
+			return err
+		}
+	}
+	for _, name := range []string{"cam_mic.plist", "cam_mic.bin", "cam_mic_constraints.plist"} {
+		fi, err := r.Stat(indicatorSource + "/" + name)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() || fi.Size() == 0 {
+			return fmt.Errorf("invalid indicator asset %s", name)
+		}
+	}
+	dir := filepath.Dir(indicatorAssets)
+	rel, err := filepath.Rel(dir, indicatorSource)
+	if err != nil {
+		return err
+	}
+	if err := r.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return r.Symlink(rel, indicatorAssets)
+}
+
 // prepareData makes what the restore process makes on a device and the firmware image does
 // not carry, in the Data volume (/private/var) of root and beside it. It may run again on
 // a root that has booted (scripts/prepare-data.sh runs it before every boot from a
@@ -106,6 +154,12 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 			fmt.Fprintf(os.Stderr, "fwprep: cannot disable TV EnhanceDialogue DSP: %v\n", err)
 		}
 	} else if !isWatch(root) {
+		if err := ensureIndicatorAssets(root); err != nil {
+			return fmt.Errorf("secure indicator assets: %w", err)
+		}
+		if err := saveDuoScreenShape(root); err != nil {
+			return fmt.Errorf("Duo screen shape: %w", err)
+		}
 		seedScreenRecording(root)
 	}
 	// No lock screen: the phone is a window on an Android device, which has its own. With

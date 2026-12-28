@@ -473,6 +473,51 @@ func TestMotionServicesByDevice(t *testing.T) {
 	}
 }
 
+func TestDuoDisplayRegistry(t *testing.T) {
+	node := func(name string, children ...*dtNode) *dtNode {
+		return &dtNode{props: []dtProp{{name: "name", value: []byte(name)}}, children: children}
+	}
+	panel := func(name string, surface uint32) *dtNode {
+		n := node(name)
+		n.props = append(n.props, dtProp{name: "surface-type", value: u32(surface)},
+			dtProp{name: "framebuffer-identifier", value: []byte(name)})
+		return n
+	}
+	dt := node("device-tree", node("arm-io", node("disp0"), node("dispsec"), node("dispext0")),
+		node("product", panel("display0", 1), panel("display1", 2)))
+	dt.props = append(dt.props, dtProp{name: "model", value: []byte("iPhone19,4")})
+	if stamp := stampFor(dt); stamp == "duo-1\n" || stamp == "duo-2\n" || stamp == registryVersion {
+		t.Fatal("existing Duo roots would not refresh the framebuffer registry")
+	}
+	count := make(map[string]int)
+	var visit func(*regNode)
+	visit = func(n *regNode) {
+		count[n.name]++
+		if n.name == "display0" || n.name == "display1" {
+			surface, _ := n.props.get("surface-type")
+			id, _ := n.props.get("framebuffer-identifier")
+			if data, ok := surface.(vData); !ok || !bytes.Equal(data, u32(0)) {
+				t.Errorf("%s: got surface type %v, want a single integrated display", n.name, surface)
+			}
+			if data, ok := id.(vData); !ok || string(data) != n.name {
+				t.Errorf("%s: lost the panel identifier", n.name)
+			}
+		}
+		if n.class == "IOMobileFramebufferShim" {
+			count["framebuffers"]++
+		}
+		for _, c := range n.children {
+			visit(c)
+		}
+	}
+	visit(buildRegistry(dt, false))
+	for key, want := range map[string]int{"framebuffers": 1, "display0": 1, "display1": 1, "dispsec": 0, "dispext0": 0} {
+		if count[key] != want {
+			t.Errorf("%s: got %d, want %d", key, count[key], want)
+		}
+	}
+}
+
 // Both the LCD driver and the phone's virtual slider use the product's range.
 func TestBacklightControl(t *testing.T) {
 	tree := func(model string, lit bool) *dtNode {

@@ -40,8 +40,6 @@ final class Kernel {
     private static final String SERIAL_CHARS = "0123456789ACDEFGHJKLMNPQRTUVWXYZ";
     static volatile BootStats stats;
     private static volatile String activeMacPanelSpec;
-    /** The Duo screen the running guest was given (panel geometry WxH@PPI). */
-    private static volatile String activeDuoPanel;
     private static volatile File lastMacPanelFile;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
@@ -248,10 +246,9 @@ final class Kernel {
             macPanelSpec = effectiveMacPanelSpec(c, extra);
             saveMacPanelSpec(c, macPanelSpec);
         } else if (device == Device.DUO) {
-            // The Duo's screen the host shows the guest on: the guest's layout and the space its
-            // touches live in are those it is given, so the kernel panel matches the GPU window.
+            // Snapshot once: the cover can change while GPU startup is in progress.
+            // Both display endpoints must keep the same native size for this boot.
             duoPanel = Device.duoPanel(Device.hostDisplay(c));
-            activeDuoPanel = duoPanel[0] + "x" + duoPanel[1] + "@" + duoPanel[2];
         }
         String islandOverride = device == Device.PHONE ? BootStats.dynamicIslandOverride(extra) : null;
         String islandMode = device == Device.PHONE
@@ -298,7 +295,7 @@ final class Kernel {
             cmd.add("0");
         } else if (device == Device.DUO) {
             cmd.add("--panel");
-            cmd.add(activeDuoPanel);
+            cmd.add(Device.duoPanelSpec(duoPanel));
         }
         boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
@@ -624,7 +621,6 @@ final class Kernel {
         stats = null;
         process = null;
         activeMacPanelSpec = null;
-        activeDuoPanel = null;
         saveMacPanelSpec(c, null);
         // The processes are ending, not ended: the new device's system starts once the old
         // one's panel link is gone (its own socket), not beside the old one's last moments.
@@ -756,21 +752,6 @@ final class Kernel {
     static synchronized void restartMac(Context c) {
         if (Device.current(c) != Device.MAC || !hasFirmware(c)) return;
         switchTo(c, Device.MAC);
-        boot(c);
-    }
-
-    /** Restarts the Duo guest when the host folded or unfolded onto the other panel shape. */
-    static synchronized boolean duoPanelChanged(Context c) {
-        if (Device.current(c) != Device.DUO) return false;
-        String now = Device.duoPanelSpec(Device.hostDisplay(c));
-        if (now.equals(activeDuoPanel)) return false;
-        activeDuoPanel = now;
-        return true;
-    }
-
-    static synchronized void restartDuo(Context c) {
-        if (Device.current(c) != Device.DUO || !hasFirmware(c)) return;
-        switchTo(c, Device.DUO);
         boot(c);
     }
 

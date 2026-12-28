@@ -22,6 +22,10 @@
 
 #include "../../kernel/bsd_sysctl.cpp"
 
+namespace idroid::loader {
+SharedCache g_cache;
+}
+
 // Isolate the process lookup while retaining the real reply and copyin/copyout.
 namespace idroid::proc {
 static Cred caller{};
@@ -89,6 +93,49 @@ struct GuestMem {
 
 constexpr uint64_t kOidAddr = 0x10000;
 constexpr uint64_t kLenAddr = 0x20000;
+
+void check_cpu_grade() {
+  using namespace idroid;
+  const uint64_t old_hi = vm::g_guest_hi;
+  vm::g_guest_hi = UINT64_MAX;
+  const auto old_cache = loader::g_cache;
+  uint32_t cpu[2] = {macho::kCpuTypeArm64, 0};
+  int32_t result = -1;
+  uint64_t len;
+  uint64_t a[] = {0, 0, reinterpret_cast<uint64_t>(&result), reinterpret_cast<uint64_t>(&len),
+                  reinterpret_cast<uint64_t>(cpu), sizeof cpu};
+  auto grade = [&](uint32_t subtype) {
+    cpu[1] = subtype;
+    len = sizeof result;
+    result = -1;
+    auto r = trap::grade_cputype(a);
+    return !r.err && len == sizeof result ? result : -1;
+  };
+  loader::g_cache.arm64e_x1 = false;
+  check(loader::g_cache.cpu_subtype() == 2 && grade(0x8000000c) == 0 && grade(3) == 0,
+        "ordinary arm64e cache does not advertise x1");
+  check(grade(0x80000002) > grade(0) && grade(0) > 0, "ordinary arm64e and arm64 slices");
+  loader::g_cache.arm64e_x1 = true;
+  check(loader::g_cache.cpu_subtype() == 12 && grade(0x8000000c) == grade(12) &&
+        grade(12) > grade(2) && grade(2) > grade(3) && grade(3) > grade(0) && grade(0) > 0,
+        "x1 cache prefers its own ABI and keeps arm64e and arm64");
+  check(grade(0x1234) == 0, "unknown CPU subtype");
+  cpu[0] = 0x01000007;
+  check(grade(0) == 0, "foreign CPU type");
+  a[5] = 4;
+  check(trap::grade_cputype(a).err == d::EINVAL_, "incomplete CPU type tuple");
+  a[5] = sizeof cpu;
+  a[4] = 1;
+  check(trap::grade_cputype(a).err == d::EFAULT_, "bad CPU type pointer");
+  a[4] = reinterpret_cast<uint64_t>(cpu);
+  len = 3;
+  result = -1;
+  check(trap::grade_cputype(a).err == d::ENOMEM_ && !len && result == -1, "short grade reply");
+  a[2] = 0;
+  check(!trap::grade_cputype(a).err && len == sizeof result, "grade reply size");
+  loader::g_cache = old_cache;
+  vm::g_guest_hi = old_hi;
+}
 
 void check_procargs() {
   using namespace idroid;
@@ -471,6 +518,7 @@ int main() {
   }
 
   check_guest_copy();
+  check_cpu_grade();
   check_procargs();
   check_name_and_format();
   if (failures) return 1;

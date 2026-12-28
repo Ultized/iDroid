@@ -276,7 +276,7 @@ void player_light(unsigned slot, uint32_t mask, uint32_t value);
 // (as 'IDGV' numbers them; 255: all stop) | 0x10000 for a pulse rather than a level.
 void gamepad_motor(unsigned slot, uint32_t report);
 
-// The picture: what the framebuffer shows now, BGRA8 or RGBA16F rows. The link
+// The picture: what the framebuffer shows now, BGRA8, RGBA16F or BGR10_XR rows. The link
 // reads it between lock and unlock (lock: false if there is none), when it is told the
 // picture changed and has a client to send it to: at most kMaxFps times a second, and
 // not at all if what it reads is what it sent last.
@@ -285,6 +285,7 @@ struct Picture {
   uint32_t width, height;
   uint64_t bytes_per_row;
   bool rgba16f;
+  bool xr10 = false;
 };
 inline constexpr int kMaxFps = 60;
 // Nominal-deadline scanout pacer: advances `next_scan_us` by the full refresh period while

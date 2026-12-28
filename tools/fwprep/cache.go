@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -832,7 +833,7 @@ func plainX1(w uint32) uint32 {
 // rewriteImage rewrites the instruction sections, as far as they lie in m, of the image whose
 // Mach-O header is at h in the file.
 func rewriteImage(b []byte, m mapping, h uint64, o Options, tsd *[]uint64) int {
-	x1 := len(b) >= 16 && string(b[:16]) == "dyld_v1arm64ex1\x00"
+	x1 := len(b) >= 16 && string(b[:16]) == x1CacheMagic
 	n, end := 0, m.foff+m.size
 	ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
 	if cmdsEnd > end {
@@ -962,9 +963,22 @@ var macCodePatches = []codePatch{
 	{addr: 0x18DEB6E6C, sum: "8827bb009e0a8b6285424166efa0775023ce98505b067fdfddf8131cb9ad65ca", words: []uint32{0xF9416E68, 0xFD401101}},
 }
 
+const (
+	x1CacheName  = "dyld_shared_cache_arm64e_x1"
+	x1CacheMagic = "dyld_v1arm64ex1\x00"
+	duoCacheUUID = "35b15eeb00c53d1db44db6ec1505d5df"
+)
+
 // The patches of the caches that have their own, by the UUID in the main file's header;
-// every other cache gets codePatches, which fail on a cache they were not made for.
+// unknown x1 caches get none. Older caches use codePatches by default.
 var patchesByCache = map[string][]codePatch{
+	// iPhone19,4 (24C69): chronod can enter QuartzCore before the window
+	// server has finished starting. CASGetDisplays can return 0xfb294002
+	// after the five-second budget. Let query_displays retry for up to 80 s
+	// (add x21, x19, x0, lsl #4), without delaying a successful query.
+	duoCacheUUID: {
+		{addr: 0x184375944, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B001275}},
+	},
 	// Mac17,13 (26C62): the same libmalloc reservation fallback as 26B131,
 	// at this build's strict flag load. No iOS or old CoreUI patches apply.
 	"e5c038ad820a3cd0b4ac962803b1edb0": {
@@ -997,7 +1011,13 @@ func selectCodePatches(dir string) {
 	replaced.Unlock()
 	main := cacheMain(dir)
 	if main == "" {
+		if files, _ := filepath.Glob(filepath.Join(dir, x1CacheName+".*")); len(files) != 0 {
+			activePatches = nil // Never identify an x1 cache by a subcache's UUID.
+		}
 		return
+	}
+	if main == x1CacheName {
+		activePatches = nil // An unreadable x1 header must not select legacy patches.
 	}
 	f, err := os.Open(filepath.Join(dir, main))
 	if err != nil {
@@ -1013,6 +1033,15 @@ func selectCodePatches(dir string) {
 		return
 	}
 	id := fmt.Sprintf("%x", uuid)
+	// The x1 layout has different image addresses. Only use patches
+	// verified for that exact x1 cache, never the older generic list.
+	if main == x1CacheName || bytes.HasPrefix(magic, []byte("dyld_v1arm64ex")) || id == duoCacheUUID {
+		activePatches = nil
+		if id == duoCacheUUID && string(magic) == x1CacheMagic {
+			activePatches = patchesByCache[id]
+		}
+		return
+	}
 	if id == phoneCacheUUID {
 		activePatches = codePatches
 	} else if id == padCacheUUID {
@@ -1036,13 +1065,6 @@ func selectCodePatches(dir string) {
 			replaced.words = map[uint64]uint32{}
 			replaced.Unlock()
 		}
-	}
-	// The patches above were made for the older cache format (dyld_v1arm64e). The newer
-	// one (dyld_v1arm64ex1, the A20 Pro's system) lays its images out differently, so the
-	// addresses do not match: do not apply them there.
-	if bytes.HasPrefix(magic, []byte("dyld_v1arm64ex")) {
-		activePatches = nil
-		return
 	}
 }
 
@@ -1201,6 +1223,93 @@ func saveCPUOverlay(dir string) error {
 	return errors.Join(saveCPUFile(main, dir, id, cpuFile), saveCPUFile(main, dir, id, alwaysFile))
 }
 
+// SpringBoard's single-screen fallback for the Duo's inner screen uses
+// a pill. SystemStatusUI rejects that rectangle for the folding panel,
+// falls back to DynamicSplit and intercepts taps across the entire home
+// screen. Supply the camera rectangle in native pixels to the existing
+// scale conversion. The cover has a separate case and is untouched.
+//
+// Use the retained DeviceTree's /product/display1 special-region-0-frame
+// (four little-endian floats, x, y, width and height). Only materialize
+// integer coordinates, bounded by this panel. The eight instructions
+// are four pairs of MOVZ W8, #coordinate and UCVTF Dn, W8.
+func duoInnerShape(dt *dtNode) (codePatch, error) {
+	for _, name := range []string{"product", "display1"} {
+		i := slices.IndexFunc(dt.children, func(n *dtNode) bool {
+			v, _ := n.prop("name")
+			return cstr(v) == name
+		})
+		if i < 0 {
+			return codePatch{}, fmt.Errorf("Duo display: missing %s", name)
+		}
+		dt = dt.children[i]
+	}
+	frame, _ := dt.prop("special-region-0-frame")
+	kind, _ := dt.prop("special-region-0-type")
+	if len(frame) != 16 || cstr(kind) != "BlankableRR" {
+		return codePatch{}, errors.New("Duo display: missing inner camera region")
+	}
+	var rect [4]uint32
+	for i := range rect {
+		v := math.Float32frombits(le.Uint32(frame[4*i:]))
+		if !(v >= 0 && v <= 65535) || v != float32(uint32(v)) {
+			return codePatch{}, errors.New("Duo display: invalid camera coordinate")
+		}
+		rect[i] = uint32(v)
+	}
+	panel := panels["iPhone19,4"]
+	if rect[2] == 0 || rect[2] != rect[3] || int(rect[0]+rect[2]) > panel[0] || int(rect[1]+rect[3]) > panel[1] {
+		return codePatch{}, errors.New("Duo display: invalid camera rectangle")
+	}
+	p := codePatch{addr: 0x228BDD6AC, cpuSubcache: ".38", always: true,
+		sum: "28d3cb5d24fb128e6ab194c3ec80e4579d5047701c386bc56faac38a46ebc965"}
+	for i, d := range []uint32{12, 10, 11, 9} {
+		p.words = append(p.words, 0x52800008|rect[i]<<5, 0x1E630100|d)
+	}
+	return p, nil
+}
+
+// The tree is available after installation of the registry, later than
+// the standalone cache pass. Refresh this private overlay on data setup
+// and on upgrades of an existing root, without rewriting SpringBoard.
+func saveDuoScreenShape(root string) error {
+	rel := filepath.Join("private/preboot/Cryptexes/OS", iosCacheDir)
+	dir := filepath.Join(root, rel)
+	main := filepath.Join(dir, x1CacheName)
+	f, err := os.Open(main)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var hdr [0x68]byte
+	_, err = f.ReadAt(hdr[:], 0)
+	f.Close()
+	if err != nil || string(hdr[:16]) != x1CacheMagic || hex.EncodeToString(hdr[0x58:]) != duoCacheUUID {
+		return err
+	}
+	dt, _, err := readDeviceTree(filepath.Join(root, registryDir, registryTree))
+	var patch codePatch
+	if err == nil {
+		patch, err = duoInnerShape(dt)
+	}
+	if err != nil {
+		// The app can boot even if job fails. A stale rectangle from a
+		// previous tree would then be applied without validating the target.
+		guest, openErr := os.OpenRoot(root)
+		if openErr != nil {
+			return errors.Join(err, openErr)
+		}
+		defer guest.Close()
+		if e := guest.Remove(filepath.Join(rel, alwaysFile)); e != nil && !os.IsNotExist(e) {
+			return errors.Join(err, e)
+		}
+		return err
+	}
+	return saveOverlayFile(main, dir, duoCacheUUID, alwaysFile, []codePatch{patch})
+}
+
 // The file a patch with cpuSubcache goes to.
 func overlayFile(p codePatch) string {
 	switch {
@@ -1213,10 +1322,14 @@ func overlayFile(p codePatch) string {
 }
 
 func saveCPUFile(main, dir, id, name string) error {
+	return saveOverlayFile(main, dir, id, name, codePatches)
+}
+
+func saveOverlayFile(main, dir, id, name string, patches []codePatch) error {
 	path := filepath.Join(dir, name)
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
-	for _, p := range codePatches {
+	for _, p := range patches {
 		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || overlayFile(p) != name {
 			continue
 		}
@@ -1472,11 +1585,8 @@ func cacheMain(dir string) string {
 	}
 	for _, p := range all {
 		base := filepath.Base(p)
-		if strings.HasSuffix(base, ".symbols") || strings.HasSuffix(base, ".atlas") || strings.HasSuffix(base, ".map") {
-			continue
-		}
-		if strings.Contains(base, ".") && !strings.Contains(base, "_x1") {
-			continue // a subcache: dyld_shared_cache_arm64e.01
+		if strings.Contains(base, ".") {
+			continue // including x1 subcaches: their UUID is not the main file's
 		}
 		return base
 	}
@@ -1650,7 +1760,7 @@ func patchCache(dir string) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
 				return nil
 			}
-			if len(b) >= 16 && string(b[:16]) == "dyld_v1arm64ex1\x00" {
+			if len(b) >= 16 && string(b[:16]) == x1CacheMagic {
 				maps, err := plainMappings(b)
 				if err != nil {
 					return err
@@ -1674,7 +1784,7 @@ func patchCache(dir string) error {
 
 // A root prepared by an older fwprep gets the code patches added since, before a boot
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
-// each version of the list (a patch already made is left). The Data volume is not touched.
+// each version of the list (a patch already made is left). See the x1 index migration below.
 const (
 	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-15\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time; 11: HEVC streams past the rate control that needs Apple's encoder; 12: apps fill a screen of a size no iPhone has; 13: missing poster staging URL; 14: Vision subject masks on CPU; 15: H.264 export frame rate hint
@@ -1700,15 +1810,27 @@ func refreshCachePatches(root string) error {
 	if dir == "" {
 		return nil // no cache yet: an install prepares it with this list
 	}
-	if cacheMain(dir) == "dyld_shared_cache_arm64e_x1" {
-		version = "x1-2-" + version
+	const x1Version = "x1-4-"
+	x1 := cacheMain(dir) == x1CacheName
+	if x1 {
+		version = x1Version + version
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
-	if b, err := os.ReadFile(stamp); err == nil && string(b) == version {
+	previous, err := os.ReadFile(stamp)
+	if err == nil && string(previous) == version {
 		return nil
 	}
 	if err := patchCache(dir); err != nil {
 		return err
+	}
+	// Older ikernels omitted x1 from libdyld's runnable architectures.
+	// LaunchServices persisted "needs update" even for built-in apps. On
+	// the first upgrade of a recognized x1 cache, rebuild both indexes.
+	// Keep them on later changes to the ordinary phone patch list.
+	if x1 && len(activePatches) != 0 && !strings.HasPrefix(string(previous), x1Version) {
+		if err := clearLaunchServicesCaches(root); err != nil {
+			return fmt.Errorf("%w: %w", errLaunchIndex, err)
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err

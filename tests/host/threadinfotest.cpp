@@ -25,6 +25,7 @@
 
 #include "../../kernel/ipc.h"
 #include "../../kernel/iokit.h"
+#include "../../kernel/loader.h"
 #include "../../kernel/memobj.h"
 #include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
@@ -261,6 +262,7 @@ int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
 }  // namespace threads
 
 namespace proc {
+GuestMemoryTotals guest_memory_totals() { return {}; }
 int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
 int32_t asid_of_pid(int32_t) { return 100000; }
@@ -399,6 +401,7 @@ bool entitlement(const char*, const char*, char*, size_t) { return false; }
 }  // namespace trap
 
 namespace loader {
+SharedCache g_cache;
 struct CrashInfo { uint64_t addr; const char* name; };
 int crash_infos(CrashInfo*, int) { return 0; }
 bool image_at(uint64_t, char*, size_t, uint64_t*) { return false; }

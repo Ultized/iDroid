@@ -291,8 +291,7 @@ enum Device {
     }
 
     /** The Duo screen as the kernel and GPU host are told of it: WxH@PPI. */
-    static String duoPanelSpec(android.view.Display d) {
-        int[] p = duoPanel(d);
+    static String duoPanelSpec(int[] p) {
         return p[0] + "x" + p[1] + "@" + p[2];
     }
 

@@ -145,4 +145,57 @@ inline uint64_t cssc_minmax_imm(uint32_t w, uint64_t value) {
                       (w & 0x80000000u) != 0);
 }
 
+// A base A64 replacement for hot FEAT_CSSC instructions. Return the
+// number of words before the branch back, or zero to keep emulating.
+// One slot includes space for that branch.
+constexpr unsigned kCsscWords = 8;
+inline unsigned emit_cssc(uint32_t* stub, uint32_t w) {
+  const uint32_t sf = w & 0x80000000u;
+  const unsigned rd = result(w), rn = source(w);
+  if (rd == 31) return 0;
+  if ((w & 0x7ffffc00u) == 0x5ac01800u) {  // CTZ
+    stub[0] = sf | 0x5ac00000u | (rn << 5) | rd;  // rbit Rd, Rn
+    stub[1] = sf | 0x5ac01000u | (rd << 5) | rd;  // clz Rd, Rd
+    return 2;
+  }
+  if ((w & 0x7ffffc00u) == 0x5ac01c00u) {  // CNT
+    // Preserve the entire vector, including the high half. FMOV to S0
+    // zeroes the high bytes, so both widths use the same reduction.
+    stub[0] = 0x3c970fe0u;  // str q0, [sp, #-144]!
+    stub[1] = (sf ? 0x9e670000u : 0x1e270000u) | (rn << 5);  // fmov d0, Xn or fmov s0, Wn
+    stub[2] = 0x0e205800u;  // cnt v0.8b, v0.8b
+    stub[3] = 0x0e31b800u;  // addv b0, v0.8b
+    stub[4] = 0x0e013c00u | rd;  // umov Wd, v0.b[0]
+    stub[5] = 0x3cc907e0u;  // ldr q0, [sp], #144
+    return 6;
+  }
+  const bool imm = (w & 0x7ff00000u) == 0x11c00000u;
+  if (!imm && (w & 0x7fe0f000u) != 0x1ac06000u) return 0;
+  unsigned rm = (w >> 16) & 31;
+  // Preserve NZCV even when Rd aliases a source. Spill scratch registers
+  // below the 128-byte Darwin red zone, keeping SP 16-byte aligned.
+  unsigned tmp = 9;
+  while (tmp == rd || tmp == rn || (!imm && tmp == rm)) ++tmp;
+  if (imm) {
+    rm = tmp + 1;
+    while (rm == rd || rm == rn) ++rm;
+  }
+  const unsigned kind = imm ? cssc_imm_kind(w) : opcode(w) - 24;
+  constexpr unsigned cond[] = {10, 2, 13, 9};  // GE, HS, LE, LS
+  unsigned n = 0;
+  stub[n++] = (imm ? 0xa9b703e0u | (rm << 10) : 0xf8170fe0u) | tmp;  // stp/str [sp, #-144]!
+  stub[n++] = 0xd53b4200u | tmp;  // mrs Xt, NZCV
+  if (imm) {
+    const auto value = cssc_imm_value(w);
+    stub[n++] = sf | (value > 255 ? 0x12800000u | (uint32_t(~value) << 5)
+                                  : 0x52800000u | (uint32_t(value) << 5)) | rm;  // movn/movz
+  }
+  const uint32_t operands = sf | (rm << 16) | (rn << 5);
+  stub[n++] = 0x6b00001fu | operands;  // cmp Rn, Rm
+  stub[n++] = 0x1a800000u | operands | (cond[kind] << 12) | rd;  // csel
+  stub[n++] = 0xd51b4200u | tmp;  // msr NZCV, Xt
+  stub[n++] = (imm ? 0xa8c903e0u | (rm << 10) : 0xf84907e0u) | tmp;  // ldp/ldr [sp], #144
+  return n;
+}
+
 }  // namespace idroid::slice_ops

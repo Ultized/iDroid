@@ -15,6 +15,9 @@ struct SharedCache {
   uint64_t dyld_mh = 0;     // dyldInCacheMH
   uint64_t dev = 0, ino = 0;
   uint64_t dynamic_offset = 0, dynamic_size = 0;
+  // Mach-O CPU subtypes of the system images, independent of --device-model.
+  bool arm64e_x1 = false;
+  int32_t cpu_subtype() const { return arm64e_x1 ? 12 : 2; }
 };
 extern SharedCache g_cache;
 extern uint32_t g_platform;  // LC_BUILD_VERSION platform: 1 macOS, 2 iOS
@@ -38,6 +41,11 @@ void map_shared_cache(const char* guest_dir);
 // remaps the writable subcache data segments; otherwise performs a full vm::reset +
 // map_shared_cache.
 void reset_and_map_shared_cache(const char* guest_dir);
+// On a host without FEAT_CSSC, replace hot CTZ, CNT and min/max
+// instructions in the x1 cache's private mappings. A competing
+// thread can already see the branch when it reads the faulting word.
+void patch_cssc(uint64_t site, uint32_t insn);
+bool is_cssc_branch(uint64_t site, uint32_t insn);
 // A PACGA in the shared cache's code that trapped (a host without FEAT_PAuth, which
 // ikernel then emulates): rewrites it to a branch into a stub that computes the same code
 // without a signal (kernel/pacga.h). Called from the SIGILL handler; does nothing where no

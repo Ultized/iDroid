@@ -144,6 +144,8 @@ uint64_t absolute_time() {
 static constexpr uint32_t kSwapSurfBase = 100;
 static constexpr size_t kSwapSurfCount = 128;
 static constexpr uint32_t kInvalidLayoutSurf = kSwapSurfBase + kSwapSurfCount - 1;
+static constexpr uint32_t kXR10Surf = kInvalidLayoutSurf - 1;
+static constexpr uint32_t kShortXR10Surf = kInvalidLayoutSurf - 2;
 static std::atomic<int> g_swap_surf_holds[kSwapSurfCount];
 static std::mutex g_swap_test_lock;
 static std::condition_variable g_swap_test_cv;
@@ -322,6 +324,7 @@ static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint32_t g_fake_cursor_format = 0x42475241u;  // 'BGRA'
 static uint32_t g_fake_cursor_width = 128;
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
+static uint8_t g_fake_desktop_xr10[16 + 320 * 64 + 64 * 64];
 
 namespace iosurface {
 static int desktop_refs = 0;
@@ -369,6 +372,16 @@ bool hold(uint32_t id, Props* out, void** base) {
     out->pixel_format = 0x42475241u;  // 'BGRA'
     if (id == kInvalidLayoutSurf) out->plane_count = 2;  // rejected by valid_picture_layout
     *base = g_fake_desktop_bgra;
+    if (id == kXR10Surf || id == kShortXR10Surf) {
+      out->pixel_format = 0x62336138;  // b3a8
+      out->plane_count = 2;
+      out->alloc_size = sizeof g_fake_desktop_xr10;
+      out->planes[0] = {64, 64, 16, 320, 16 + 320 * 64, 4, 1, 1};
+      out->planes[1] = {64, 64, 16 + 320 * 64, 64, 64 * 64, 1, 1, 1};
+      out->planes[1].base = out->planes[1].offset;
+      if (id == kShortXR10Surf) out->planes[0].size = 320 * 63;
+      *base = g_fake_desktop_xr10;
+    }
     g_swap_surf_holds[id - kSwapSurfBase].fetch_add(1, std::memory_order_acq_rel);
     if (id != kInvalidLayoutSurf && g_swap_track_presents && !pthread_equal(pthread_self(), g_swap_main_tid)) {
       std::lock_guard<std::mutex> lock(g_swap_test_lock);
@@ -3270,6 +3283,48 @@ int main() {
     if (child == 0) _exit(iokit::has_dynamic_island() ? 0 : 1);
     int status = 0;
     expect("native island without override", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+
+    // A foldable's two device-tree panels share one virtual framebuffer.
+    // Keep its native shape even when the ordinary island table is nearer.
+    const std::string cover = "11111111-1111-4111-8111-111111111111";
+    const std::string inner = "22222222-2222-4222-8222-222222222222";
+    auto panel = [](const char* name, int id, const std::string& uuid) {
+      return Val::dictOf({{"name", Val(name)}, {"id", Val(id)}, {"planes", Val(2)},
+                          {"props", Val::dictOf({{"framebuffer-identifier", Val::data(uuid + '\0')}})}});
+    };
+    for (auto& [key, value] : product.dict)
+      if (key == "children") value = Val::arrOf({panel("display0", 31, cover), panel("display1", 32, inner)});
+    Val fold = Val::dictOf({{"name", Val("Root")}, {"id", Val(1)}, {"planes", Val(3)},
+                            {"children", Val::arrOf({product, hid_node("touchscreen", 4, 0xD, 4), fb})}});
+    std::string dual("\xd3\x00\x00\x00", 4);
+    encode(fold, true, dual);
+    if (!write_registry(dual)) return 2;
+    for (bool folded : {true, false}) {
+      fflush(stdout);
+      child = fork();
+      if (child == 0) {
+        g_test_identity.panel_width = 1878;
+        iokit::g_panel_width = folded ? 1398 : 1878;
+        auto check_prop = [](const char* name, const char* key, const std::string& want) {
+          std::string match, req, reply;
+          putCStr(match, (std::string("<dict><key>IONameMatch</key><string>") + name + "</string></dict>").c_str());
+          const uint64_t n = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+          putCStr(req, key);
+          put32(req, 64);
+          expect(key, ask(2812, static_cast<uint32_t>(n), req, &reply), 0);
+          expect(key, reply.size() >= 4 + want.size() && u32At(reply, 0) == want.size() &&
+                          reply.substr(4, want.size()) == want, 1);
+        };
+        const std::string uuid = (folded ? cover : inner) + '\0';
+        check_prop("disp0", "IOMFBUUID", uuid);
+        check_prop("touchscreen", "displayUUID", uuid);
+        check_prop("product", "artwork-device-subtype", std::string("\xe4\x09\0\0", 4));
+        fflush(stdout);
+        _exit(failures ? 1 : 0);
+      }
+      expect(folded ? "cover panel" : "inner panel",
+             child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+    }
     if (!write_registry(registry)) return 2;
   }
 
@@ -4026,6 +4081,21 @@ int main() {
         g_present_surface_hook = nullptr;
       }
       sendPower(1);  // restore shared g_panel_on state
+      check_child("present a two-plane XR10 frame", sendFrame(173, kXR10Surf) == 0 && wait_front(kXR10Surf));
+      hostlink::Picture pic{};
+      bool locked = hostlink::g_front_lock && hostlink::g_front_lock(&pic);
+      check_child("XR10 scanout uses the colour plane's visible offset and stride",
+                  locked && pic.xr10 && !pic.rgba16f && pic.pixels == g_fake_desktop_xr10 + 16 &&
+                      pic.width == 64 && pic.height == 64 && pic.bytes_per_row == 320);
+      if (locked) hostlink::g_front_unlock();
+      check_child("enqueue truncated XR10 frame", sendFrame(174, kShortXR10Surf) == 0);
+      {
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        check_child("truncated XR10 plane cannot displace a valid frame",
+                    g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                      return holds_of(kShortXR10Surf) == 0;
+                    }) && holds_of(kXR10Surf) == 1);
+      }
       _exit(child_fail ? 1 : 0);
     }
     int status = 0;

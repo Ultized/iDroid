@@ -521,9 +521,18 @@ static bool recv_exact_timeout(int fd, void* out, size_t n, int timeout_ms) {
 static pthread_mutex_t g_scan_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_scan_bgra[4 * 4 * 4] = {};
 static uint8_t g_scan_seq = 1;
+static bool g_scan_xr10 = false;
 
 static bool test_lock_scanout(hostlink::Picture* pic) {
   pthread_mutex_lock(&g_scan_lock);
+  if (g_scan_xr10) {
+    static constexpr uint32_t rows[] = {
+        (894u << 20) | (384u << 10) | 638u, 0, 0,
+        (384u << 20) | (639u << 10) | 1023u, 0, 0,
+    };
+    *pic = {reinterpret_cast<const uint8_t*>(rows), 1, 2, 12, false, true};
+    return true;
+  }
   g_scan_bgra[0] = ++g_scan_seq;
   pic->pixels = g_scan_bgra;
   pic->width = 4;
@@ -566,6 +575,18 @@ static void test_panel_cursor_protocol() {
     hostlink::cursor_pos(11, 22, 2, 2, 1920, 1080, true);
     pollfd pfd = {fd_a, POLLIN, 0};
     check(poll(&pfd, 1, 60) == 0, "Client A without IDCU never receives IDCB/IDCP");
+    pthread_mutex_lock(&g_scan_lock);
+    g_scan_xr10 = true;
+    pthread_mutex_unlock(&g_scan_lock);
+    hostlink::changed();
+    const uint8_t expected[] = {255, 0, 127, 255, 0, 128, 255, 255};
+    check(recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == 0x42464449u &&
+              hdr[1] == 1 && hdr[2] == 2 && recv_exact_timeout(fd_a, fbuf, sizeof expected, 1000) &&
+              !memcmp(fbuf, expected, sizeof expected),
+          "panel converts padded BGR10_XR rows to clipped opaque RGBA8");
+    pthread_mutex_lock(&g_scan_lock);
+    g_scan_xr10 = false;
+    pthread_mutex_unlock(&g_scan_lock);
     close(fd_a);
   }
   usleep(20000);

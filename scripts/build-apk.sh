@@ -5,6 +5,8 @@
 # tools (no Gradle). The app carries ikernel (build/android/ikernel, scripts/build.sh) as
 # a native library: the one place in a package an app may execute a file from.
 # Debuggable, so that run-as can put the firmware into its data directory.
+# IDROID_FOLD=1 builds the aligned, unsigned iDroid Fold variant for signing
+# with the original installation's keystore.
 set -e
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
@@ -45,8 +47,26 @@ fi
 # The zip of the APK's entries; without it nothing can be added to base.apk.
 command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
 rm -rf "$O" && mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
-"$AAPT2" compile --dir app/res -o "$O/res.zip"
-"$AAPT2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
+manifest=app/AndroidManifest.xml
+res=app/res
+set --
+if [ "$IDROID_FOLD" = 1 ]; then
+  # Leave Java classes and R in dev.idroid.panel. aapt2 expands relative
+  # component names before assigning the original Fold application ID.
+  manifest="$O/AndroidManifest.xml"
+  sed -e 's/android:label="iDroid"/android:label="iDroid Fold"/' \
+      -e 's/android:taskAffinity="dev\.idroid\.panel\./android:taskAffinity="dev.idroid.fold./g' \
+      -e 's/android:authorities="dev\.idroid\.panel\./android:authorities="dev.idroid.fold./g' \
+      app/AndroidManifest.xml > "$manifest"
+  # The launcher's long-press Settings intent lives outside the manifest.
+  res="$O/res"
+  cp -R app/res "$res"
+  sed 's/android:targetPackage="dev\.idroid\.panel"/android:targetPackage="dev.idroid.fold"/' \
+      app/res/xml/shortcuts.xml > "$res/xml/shortcuts.xml"
+  set -- --rename-manifest-package dev.idroid.fold
+fi
+"$AAPT2" compile --dir "$res" -o "$O/res.zip"
+"$AAPT2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$manifest" --java "$O/gen" "$@" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
 if [ -d app/hidden-api ]; then
   javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/hidden-classes" $(find app/hidden-api -name '*.java')
@@ -291,6 +311,11 @@ mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 if [ -e .git ] && revision=$(git describe --always --exclude='*' --abbrev=64 --dirty 2>/dev/null); then
   printf '%s\n' "$revision" > "$O/assets/revision.txt"
   (cd "$O" && zip -q base.apk assets/revision.txt)
+fi
+if [ "$IDROID_FOLD" = 1 ]; then
+  "$ZIPALIGN" -f 4 "$O/base.apk" "$O/idroid-fold-unsigned.apk"
+  echo "build-apk.sh: $O/idroid-fold-unsigned.apk $VERSION_NAME ($VERSION_CODE) requires the original Fold signing key"
+  exit 0
 fi
 "$ZIPALIGN" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.

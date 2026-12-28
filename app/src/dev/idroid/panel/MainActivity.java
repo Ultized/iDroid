@@ -1338,11 +1338,11 @@ public class MainActivity extends Activity {
         if (link != null) link.refreshDisplayRotation();
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
-        // The host foldable folded or unfolded: the Duo's two panels have different shapes, so
-        // restart its guest with the shape of the screen it is now shown on.
-        if (Device.current(this) == Device.DUO && Kernel.duoPanelChanged(this)) {
-            final android.content.Context app = getApplicationContext();
-            new Thread(() -> Kernel.restartDuo(app), "restart duo for fold").start();
+        // Folding can replace the host surface without changing the rotation.
+        // Keep the live guest and fit its framebuffer and touch map to the new view.
+        if (panel != null && Device.current(this) == Device.DUO) {
+            panel.cancelTouches();
+            panel.post(panel::syncRotation);
         }
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;

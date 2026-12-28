@@ -64,8 +64,11 @@ bool write_code(uint64_t, const void*, size_t, bool) { return false; }
 }  // namespace vm
 
 namespace loader {
+SharedCache g_cache;
 void patch_pacga(uint64_t, uint32_t) {}
 bool is_pacga_branch(uint64_t, uint32_t) { return false; }
+void patch_cssc(uint64_t, uint32_t) {}
+bool is_cssc_branch(uint64_t, uint32_t) { return false; }
 }  // namespace loader
 
 namespace trap {
@@ -162,6 +165,15 @@ int main() {
     uc.uc_mcontext.regs[19] = reinterpret_cast<uint64_t>(rw + 4);
     check(!run_insn(code, uc, 0xd901c27fu), "STLUR not emulated when HWCAP_ILRCPC is present");
     check(!run_insn(code, uc, 0xd9410008u), "LDAPUR not emulated when HWCAP_ILRCPC is present");
+  }
+
+  // The tag instructions sharing the 0xd9 prefix still step over a word
+  // in an untagged guest, independent of RCpc2 support.
+  constexpr uint32_t tags[] = {0xd9200883u, 0xd96000c5u, 0xd960096au, 0xd9e009acu};
+  for (uint32_t insn : tags) {
+    ucontext_t uc{};
+    check(run_insn(code, uc, insn) && uc.uc_mcontext.pc == reinterpret_cast<uint64_t>(code + 1),
+          "MTE: STG, LDG, STZG and STZ2G are distinct from RCpc2");
   }
 
   // 2. Host with HWCAP_LRCPC but WITHOUT HWCAP_ILRCPC (exact #3780 Exynos 1380 config).
