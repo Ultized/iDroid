@@ -475,6 +475,13 @@ public class MainActivity extends Activity {
         } else if (watch) {
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         } else {
+            if (device == Device.DUO) {
+                // SpringBoard animates the turn inside the panel. Switch the window
+                // directly so Android doesn't rotate a snapshot of the old layout first.
+                WindowManager.LayoutParams attrs = getWindow().getAttributes();
+                attrs.rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT;
+                getWindow().setAttributes(attrs);
+            }
             orientationLock = new OrientationLockSync(this, device, this::syncRequestedOrientation,
                     () -> panel != null && panel.orientationSettled(),
                     () -> { if (panel != null) panel.resyncOrientation(); });
