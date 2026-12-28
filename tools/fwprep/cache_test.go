@@ -39,7 +39,7 @@ func TestDuoCacheSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	copy(header[0x58:], id)
-	check(header, 5)
+	check(header, 7)
 	if p := activePatches[0]; p.addr != 0x184375944 || p.sum == "" || !slices.Equal(p.words, []uint32{0x8b001275}) {
 		t.Fatalf("unexpected display query patch: %+v", p)
 	}
@@ -50,7 +50,7 @@ func TestDuoCacheSelection(t *testing.T) {
 	header[14] = '2'
 	check(header, 0)
 	header[14] = '1'
-	check(header, 5)
+	check(header, 7)
 	if err := os.Rename(main, main+".01"); err != nil {
 		t.Fatal(err)
 	}
@@ -61,38 +61,64 @@ func TestDuoCacheSelection(t *testing.T) {
 }
 
 func TestDuoRotationOverlay(t *testing.T) {
-	// Place all the private sites in a synthetic mapping. A partially
-	// published set would rotate the home screen but strand apps in
-	// portrait, or read a pose for a second screen that doesn't exist.
+	// Lay out the window and grid sites in two synthetic subcaches.
+	// A mixed set would rotate the icons under a stationary status bar
+	// or put the last column behind the Dock.
 	dir := t.TempDir()
 	main := filepath.Join(dir, x1CacheName)
 	path := filepath.Join(dir, alwaysFile)
-	b := patchCacheFile(0x48)
-	le.PutUint32(b[0x40+28:], 5)
+	window, grid := patchCacheFile(0x48), patchCacheFile(0x48)
+	le.PutUint32(window[0x40+28:], 5)
+	le.PutUint32(grid[0x40+28:], 5)
+	le.PutUint64(grid[0x40:], 0x30000)
 	patches := slices.Clone(patchesByCache[duoCacheUUID])
-	want := []uint32{0xD2800040, 0xD2800000, 0x52800020, 0xF27AF81F}
-	if len(patches) != 1+len(want) {
+	sites := []struct {
+		suffix string
+		words  []uint32
+	}{
+		{".38", []uint32{0xD2800040}},
+		{".38", []uint32{0xD2800000}},
+		{".38", []uint32{0x52800020}},
+		{".38", []uint32{0x1A9F87F4}},
+		{".17", []uint32{0xF1007F88, 0x1E690C69}},
+		{".17", []uint32{0xF27FF908, 0x54000041}},
+	}
+	if len(patches) != 1+len(sites) {
 		t.Fatalf("unexpected Duo patch count: %d", len(patches))
 	}
 	seen := make(map[uint64]bool)
-	for i, w := range want {
+	for i, site := range sites {
 		p := &patches[1+i]
-		if seen[p.addr] || p.addr%4 != 0 || p.cpuSubcache != ".38" || !p.always || !slices.Equal(p.words, []uint32{w}) {
+		if p.cpuSubcache != site.suffix || !p.always || !slices.Equal(p.words, site.words) {
 			t.Fatalf("invalid private display patch: %+v", p)
 		}
 		if digest, err := hex.DecodeString(p.sum); err != nil || len(digest) != sha256.Size {
 			t.Fatalf("invalid display target digest at %#x", p.addr)
 		}
-		seen[p.addr] = true
-		p.addr = 0x10040 + 4*uint64(i)
-		copy(b[0x1040+4*i:], u32(uint32(i+1)))
-		sum := sha256.Sum256(b[0x1040+4*i : 0x1044+4*i])
+		b := window
+		if site.suffix == ".17" {
+			b = grid
+		}
+		off := 0x40 + i*8
+		data := b[0x1000+off : 0x1000+off+4*len(site.words)]
+		for j := range site.words {
+			addr := p.addr + 4*uint64(j)
+			if seen[addr] || addr%4 != 0 {
+				t.Fatalf("duplicate or unaligned site at %#x", addr)
+			}
+			seen[addr] = true
+			le.PutUint32(data[4*j:], uint32(off+4*j))
+		}
+		p.addr = le.Uint64(b[0x40:]) + uint64(off)
+		sum := sha256.Sum256(data)
 		p.sum = hex.EncodeToString(sum[:])
 	}
 	apply := func() error {
 		t.Helper()
-		if err := os.WriteFile(main+".38", b, 0o600); err != nil {
-			t.Fatal(err)
+		for suffix, b := range map[string][]byte{".38": window, ".17": grid} {
+			if err := os.WriteFile(main+suffix, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		return saveOverlayFile(main, dir, duoCacheUUID, alwaysFile, patches)
 	}
@@ -100,10 +126,12 @@ func TestDuoRotationOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(path)
-	if err != nil || string(got) != "uuid "+duoCacheUUID+"\n10040 d2800040\n10044 d2800000\n10048 52800020\n1004c f27af81f\nend\n" {
+	want := "uuid " + duoCacheUUID + "\n10040 d2800040\n10048 d2800000\n10050 52800020\n10058 1a9f87f4\n" +
+		"30060 f1007f88\n30064 1e690c69\n30068 f27ff908\n3006c 54000041\nend\n"
+	if err != nil || string(got) != want {
 		t.Fatalf("wrong private overlay: %q, %v", got, err)
 	}
-	b[0x104c] ^= 1
+	grid[0x106c] ^= 1
 	if apply() == nil {
 		t.Fatal("accepted a modified final site")
 	}

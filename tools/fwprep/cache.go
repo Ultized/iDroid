@@ -995,10 +995,23 @@ var patchesByCache = map[string][]codePatch{
 			sum: "dd6d7ef6dd39567905de26935d0a610a7ba87a3d4cebc6c4d68cb6417a07a0d4", words: []uint32{0xD2800000}},
 		{addr: 0x228CFF434, cpuSubcache: ".38", always: true,
 			sum: "9fe3c68a1a4beab092f48310f8f676e0694c4a94d992197ae3627410684d629d", words: []uint32{0x52800020}},
-		// SBStatusBarWindow decides whether it rotates before the screen
-		// type settles at 0x20. Accept both 0 and 0x20 (tst x0, #~0x20).
-		{addr: 0x228C4E474, cpuSubcache: ".38", always: true,
-			sum: "f77942562a4c578ef34ab20889879089a62792adab0faaa2d51ec7093a0f6ef5", words: []uint32{0xF27AF81F}},
+		// SBStatusBarWindow decides whether it rotates while the screen
+		// type is still 0, and again once it is 0x1f (cover) or 0x20
+		// (inner). Use the existing comparison with 0x20 as an upper
+		// bound for this single-display configuration: cset w20, ls.
+		{addr: 0x228C4E478, cpuSubcache: ".38", always: true,
+			sum: "5f60db2ddb377f14e53d6ac9977dc8e5356ac779e1f4a2afeaf6defa8b6540db", words: []uint32{0x1A9F87F4}},
+		// The cover's vertical Dock stays on the right in landscape. In
+		// SpringBoardHome's root grid only, reuse the portrait right inset
+		// (d3) for the landscape one (d9) on type 0x1f. Other layouts
+		// keep their own insets, including the inner screen's zero.
+		// subs x8, x28, #31; fcsel d9, d3, d9, eq.
+		{addr: 0x1C5DF6FDC, cpuSubcache: ".17", always: true,
+			sum: "42841e3430914a71bf92ccbf2d2eb4eacd4cfc374f28292fce5babf75c611715", words: []uint32{0xF1007F88, 0x1E690C69}},
+		// Preserve the original unsigned (type - 31) < 2 test and clear
+		// x8 on that path: ands x8, x8, #-2; b.ne .+8.
+		{addr: 0x1C5DF6FF4, cpuSubcache: ".17", always: true,
+			sum: "913ce5c774882c55a8d03160160675e9d1d6b047020b128c84233175c860b759", words: []uint32{0xF27FF908, 0x54000041}},
 	},
 	// Mac17,13 (26C62): the same libmalloc reservation fallback as 26B131,
 	// at this build's strict flag load. No iOS or old CoreUI patches apply.
