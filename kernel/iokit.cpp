@@ -95,6 +95,10 @@ struct DuoPanel {
 };
 DuoPanel* g_duo;
 int g_scene_fd, g_display_fd;
+// SpringBoard checks the primary scene on its main queue up to 200 times at
+// 16 ms intervals. That excludes time spent doing the first layout and shader
+// compilation. Keep this a recovery bound, never a signal that the scene drew.
+constexpr uint64_t kDuoSceneLimitMs = 6500;
 
 bool duo_ready() {
   if (strcmp(identity::get().machine, "iPhone19,4")) return false;
@@ -3564,7 +3568,17 @@ bool awaiting_scene() {
   bool ready = false;
   while (recv(g_display_fd, &reply, sizeof reply, MSG_DONTWAIT) == sizeof reply)
     if ((reply & ~12u) == pending) ready = true;
-  if (!ready && frames_now_ms() < g_duo->deadline_ms.load()) return true;
+  const uint64_t now = frames_now_ms(), deadline = g_duo->deadline_ms.load();
+  if (!ready && now < deadline) return true;
+  if (!ready) {
+    // Resume scanout if SpringBoard died, but never turn a blank recovery
+    // frame into IDFP. The host has a separate, bounded recovery path.
+    g_duo->first_frame.store(0);
+    logf("Duo: scene %u did not settle before the display deadline", pending);
+  } else if (now + kDuoSceneLimitMs >= deadline + 1000) {
+    logf("Duo: scene %u settled in %llu ms", pending,
+         static_cast<unsigned long long>(now + kDuoSceneLimitMs - deadline));
+  }
   g_duo->pending.store(0);
   ILOG(kFrames, "Duo: scene %u %s", pending, ready ? "ready" : "timed out");
   return false;
@@ -6069,8 +6083,7 @@ void input_from_host(const hostlink::Input& in) {
       if (!g_duo || (in.x != 1 && in.x != 2) || !(in.y >= 0 && in.y <= 3) ||
           in.y != std::floor(in.y) || in.z != 0) return;
       const uint32_t pose = static_cast<unsigned>(in.x) | (static_cast<unsigned>(in.y) << 2);
-      const uint32_t prev = g_duo->pose.load();
-      if (pose == (prev & 15)) return;
+      if (pose == (g_duo->pose.load() & 15)) return;
       // Cancel contacts on their original service before changing either transform.
       if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
         for (uint32_t i = 0; i < std::size(g_fingers); ++i) {
@@ -6079,10 +6092,16 @@ void input_from_host(const hostlink::Input& in) {
         }
       }
       shm::Hold lock(g_duo->lock);
+      const uint32_t prev = g_duo->pose.load();
+      if (pose == (prev & 15)) return;
       uint32_t serial = prev & ~15u;
-      if ((prev ^ pose) & 3) {
+      const bool switching = (prev ^ pose) & 3;
+      // The hinge can lead Android's rotation callback. If a new orientation
+      // arrives before the first frame, the old scene's acknowledgement is
+      // no longer sufficient, even when both refer to the same display.
+      if (switching || g_duo->first_frame.load()) {
         serial += 16;
-        g_duo->deadline_ms.store(frames_now_ms() + 3500);
+        if (switching) g_duo->deadline_ms.store(frames_now_ms() + kDuoSceneLimitMs);
         g_duo->first_frame.store(serial | (pose & 3));
         g_duo->pending.store(serial | (pose & 3));
         ILOG(kFrames, "Duo: changing scene to %u", serial | (pose & 3));

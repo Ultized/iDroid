@@ -669,6 +669,19 @@ static void test_panel_cursor_protocol() {
     pthread_mutex_lock(&g_scan_lock);
     g_scan_half = false;
     pthread_mutex_unlock(&g_scan_lock);
+    shot[1] = 0x80000001u;
+    shot[2] = 2;
+    check(send(fd_a, shot, sizeof shot, 0) == static_cast<ssize_t>(sizeof shot) &&
+              recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == shot[0] &&
+              hdr[1] == 2 && hdr[2] == 2 && hdr[3] == shot[1] &&
+              recv_exact_timeout(fd_a, fbuf, 2 * 2 * 4, 1000),
+          "IDFS respects a smaller requested edge and echoes the full request ID");
+    shot[2] = UINT32_MAX;
+    check(send(fd_a, shot, sizeof shot, 0) == static_cast<ssize_t>(sizeof shot) &&
+              recv_exact_timeout(fd_a, hdr, sizeof hdr, 1000) && hdr[0] == shot[0] &&
+              hdr[1] == 4 && hdr[2] == 4 && hdr[3] == shot[1] &&
+              recv_exact_timeout(fd_a, fbuf, sizeof fbuf, 1000),
+          "IDFS caps an oversized edge and leaves the next packet aligned");
     close(fd_a);
   }
   usleep(20000);

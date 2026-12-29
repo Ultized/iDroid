@@ -4,6 +4,7 @@ package dev.idroid.panel;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.concurrent.TimeUnit;
 
@@ -66,7 +67,40 @@ public class BootWaitTest {
             throw new AssertionError("a fresh boot must wait again");
     }
 
+    private static void duoBoot() {
+        BootWait.DuoHome boot = new BootWait.DuoHome();
+        ByteBuffer pixels = ByteBuffer.allocate(24 * 24 * 4);
+        for (int i = 3; i < pixels.capacity(); i += 4) pixels.put(i, (byte) 255);
+        if (boot.request(0, 1000) != 0) throw new AssertionError("too early");
+        int first = boot.request(0, 3000);
+        if (first >= 0 || boot.request(1, 3600) != 0) throw new AssertionError("overlapping reads");
+        boot.sample(first, 24, 24, pixels);
+        if (boot.ready(4000) || boot.request(0, 4000) != 0) throw new AssertionError("blank scanout");
+        for (int y = 8; y < 16; ++y)
+            for (int x = 8; x < 16; ++x) pixels.putInt((y * 24 + x) * 4, -1);
+        int logo = boot.request(1, 5200);
+        boot.sample(logo, 24, 24, pixels);
+        if (boot.ready(6000) || boot.request(2, 5320) != 0) throw new AssertionError("logo exposed");
+        int lost = boot.request(2, 6500);
+        int next = boot.request(5, 8100);
+        for (int i = 0; i < pixels.capacity(); i += 4) pixels.put(i, (byte) 170);
+        boot.sample(lost, 24, 24, pixels);
+        if (boot.ready(8200)) throw new AssertionError("late reply");
+        boot.sample(next, 24, 24, pixels);
+        if (!boot.ready(8300) || boot.request(7, 9000) != 0) throw new AssertionError("desktop delayed");
+        boot.reset();
+        int current = boot.request(1, 100);
+        boot.sample(next, 24, 24, pixels);
+        if (boot.ready(140)) throw new AssertionError("previous panel");
+        boot.sample(current, 24, 24, pixels);
+        if (!boot.ready(150)) throw new AssertionError("fast desktop delayed");
+        boot.reset();
+        if (boot.ready(14_999) || !boot.ready(15_000) || boot.request(0, 15_001) != 0)
+            throw new AssertionError("static panel must recover");
+    }
+
     public static void main(String[] args) throws InterruptedException, IOException {
+        duoBoot();
         panelLoss();
         BootWait.DisplayRecovery display = new BootWait.DisplayRecovery();
         if (!display.restart(0) || display.restart(1) || display.restart(179_999)

@@ -26,7 +26,8 @@
 //     is what the client's screen should refresh at: 0 from a server that does not say);
 //   a fold handoff: u32 'IDFP', u32 surface (1 cover, 2 inner), u32 sequence, u32 0.
 //   a fold image: u32 'IDFS', u32 width, height, request ID, then width*height RGBA pixels
-//      (0 by 0 if unavailable). Request with 'IDFS', a nonzero ID and three zero words.
+//      (0 by 0 if unavailable). Request with 'IDFS', a nonzero ID, maximum edge (0 for 960),
+//      and two zero words. Older servers ignore the requested edge.
 //     The next scanout belongs to this panel, even on a fixed-size GPU link;
 //   a motion sensor's rate: u32 'IDSR', u32 sensor (1 accelerometer, 2 gyro, 3 magnetometer,
 //     4 device motion, 5 orientation, 6 ambient light, 7 compass device motion,

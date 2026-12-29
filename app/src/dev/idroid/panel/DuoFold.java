@@ -7,7 +7,9 @@ final class DuoFold {
     private int display, prediction;
     private boolean armed;
     private float previous = Float.NaN;
-    private long sampleTime;
+    private long sampleTime, lastAdvance;
+    private float travel;
+    static final int STALL_MS = 520;
     private int closing;
     private final int[] turns = {-1, -1, -1};
     float depth;
@@ -20,6 +22,18 @@ final class DuoFold {
     int target() { return prediction != 0 ? prediction : display; }
     boolean predicting() { return prediction != 0; }
 
+    // Rear display presentations keep the inside as the primary screen.
+    // Release before either endpoint so Android can finish the physical swap.
+    boolean overlap() { return display == 2 && previous > 28 && previous < 162; }
+
+    // An Android mode callback can take as long as the user takes to open
+    // the device. Only expire a prediction after the hinge stops advancing.
+    long remainingMillis(long now) {
+        if (!predicting()) return 0;
+        long idle = Math.max(0, now - lastAdvance);
+        return Math.max(0, STALL_MS - idle / 1_000_000L);
+    }
+
     // Before the mode callback Android still reports the departing display's
     // rotation. The other panel can have a different natural orientation.
     int rotation(int host) {
@@ -29,9 +43,29 @@ final class DuoFold {
 
     boolean mode(int surface) {
         if (surface == 0 || surface == display) return false;
+        // The final hinge sample may precede the display callback. An
+        // on-change sensor will not repeat it when the next gesture starts.
+        float last = previous;
+        long when = sampleTime;
         display = surface;
         reset();
+        if (atRest(last)) prime(last, when);
         return true;
+    }
+
+    private boolean atRest(float degrees) {
+        return display == 1 ? degrees <= 3 : display == 2 && degrees >= 165;
+    }
+
+    // While the guest is booting, remember where the hinge rests without
+    // requesting a frame or predicting a switch from a half-open position.
+    void prime(float degrees, long nanos) {
+        if (predicting() || !(degrees >= 0 && degrees <= 180) || nanos <= sampleTime) return;
+        armed = atRest(degrees);
+        previous = degrees;
+        sampleTime = nanos;
+        closing = 0;
+        depth = 0;
     }
 
     void reset() {
@@ -39,7 +73,8 @@ final class DuoFold {
         armed = false;
         previous = Float.NaN;
         closing = 0;
-        sampleTime = 0;
+        sampleTime = lastAdvance = 0;
+        travel = 0;
         depth = 0;
     }
 
@@ -55,20 +90,27 @@ final class DuoFold {
         sampleTime = nanos;
         previous = degrees;
         boolean opening = display == 1;
-        if (opening ? degrees <= 3 : degrees >= 165) {
+        if (atRest(degrees)) {
             armed = true;
             prediction = 0;
             depth = 0;
         } else if (armed) {
             depth = opening ? ease((degrees - 3) / 52) : ease((165 - degrees) / 117);
+            float distance = opening ? degrees : 180 - degrees;
+            boolean wasPredicting = predicting();
             // A fast, sustained close gives the destination time to lay out
             // during the gesture. At reading speed wait until almost closed.
             if (opening) {
                 if (degrees >= 6 && delta > 0) prediction = 2;
-                if (degrees < 5) prediction = 0;
+                if (degrees < 5 || (wasPredicting && distance < travel - 10)) prediction = 0;
             } else {
                 if (degrees <= (closing >= 3 ? 108 : 42) && delta < 0) prediction = 1;
                 if (degrees > 63 && delta > 2) prediction = 0;
+            }
+            // Ignore one-degree jitter while resting at an intermediate angle.
+            if (predicting() && (!wasPredicting || distance >= travel + 2)) {
+                lastAdvance = nanos;
+                travel = distance;
             }
         }
         return true;

@@ -129,7 +129,8 @@ static void presentScene(void *context) {
 }
 
 static void sceneReady(void *context) {
-  // A turn during a fold changes bits 2..3 but does not start a new handoff.
+  // Match the panel and generation. A turn before the first frame advances
+  // the generation too, so a callback for the previous orientation is stale.
   if ((uint32_t)(uintptr_t)context != (wanted & ~12u)) return;
   id app = ask((id)objc_getClass("UIApplication"), "sharedApplication");
   id coordinator = ask(app, "displayContentModeCoordinator");

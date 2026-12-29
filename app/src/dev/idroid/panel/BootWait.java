@@ -3,6 +3,7 @@ package dev.idroid.panel;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.concurrent.TimeUnit;
@@ -17,6 +18,59 @@ final class BootWait {
     static boolean panelReady(boolean connected, boolean ready, boolean bootShown,
                               long connectedMs, long timeoutMs) {
         return connected && (ready || bootShown || connectedMs >= timeoutMs);
+    }
+
+    // Duo may send several black frames while the second scene is being
+    // arranged. Probe only changed scanouts, keeping no image across calls.
+    // A failed read or an intentionally dark screen must not strand the splash.
+    static final class DuoHome {
+        static final int EDGE = 48;
+        private int serial, pending;
+        private long sampled = -1, sentAt;
+        private boolean content;
+
+        void reset() {
+            pending = 0;
+            sampled = -1;
+            content = false;
+        }
+
+        boolean ready(long elapsedMs) {
+            return content || elapsedMs >= 15_000;
+        }
+
+        int request(long frames, long elapsedMs) {
+            if (ready(elapsedMs) || (frames == 0 && elapsedMs < 3000) || frames == sampled) return 0;
+            // An unavailable scanout has no payload and requests may coalesce.
+            if (sampled >= 0 && elapsedMs - sentAt < (pending == 0 ? 250 : 1000)) return 0;
+            sampled = frames;
+            sentAt = elapsedMs;
+            // Negative IDs distinguish these probes from the fold animation's pictures.
+            if (++serial <= 0) serial = 1;
+            pending = -serial;
+            return pending;
+        }
+
+        void sample(int id, int width, int height, ByteBuffer rgba) {
+            if (pending == 0 || id != pending) return;
+            pending = 0;
+            // Ignore the status bar, the edges and the central boot logo.
+            // A fixed grid also bounds the work with an older, larger reply.
+            int lit = 0;
+            for (int y = 1; y < 11; ++y) {
+                for (int x = 1; x < 11; ++x) {
+                    if (x >= 4 && x < 8 && y >= 4 && y < 8) continue;
+                    int row = (2 * y + 1) * height / 24;
+                    int column = (2 * x + 1) * width / 24;
+                    int i = 4 * (row * width + column);
+                    int rgb = (rgba.get(i) | rgba.get(i + 1) | rgba.get(i + 2)) & 255;
+                    if (rgb >= 32 && ++lit >= 4) {
+                        content = true;
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     // Only the watcher that still owns the boot may consume a complete marker.

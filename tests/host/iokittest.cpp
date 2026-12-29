@@ -301,7 +301,11 @@ void player_light(unsigned, uint32_t, uint32_t) {}
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
-void fold_ready(unsigned) {}
+static unsigned fold_panel, fold_notifications;
+void fold_ready(unsigned panel) {
+  fold_panel = panel;
+  ++fold_notifications;
+}
 void brightness(uint32_t) {}
 static int g_hostlink_color_calls = 0;
 static float g_hostlink_last_color[9] = {};
@@ -3610,11 +3614,13 @@ int main() {
       iokit::g_panel_width = 1398;
       iokit::init_panel_power();
       expect("Duo panel channel", iokit::dual_panel(), 1);
+      uint64_t inner_conn = 0;
       auto display = [&](const char* name, const std::string& uuid, int width, int height) {
         const auto node = check_prop(name, "IOMFBUUID", uuid + '\0');
         auto opened = hid_request(2862, mig::Kobj::kIoObject, node, 0);
         uint64_t conn = 0;
         if (opened.ports.empty() || ipc::kobject_of(opened.ports[0], &conn) == mig::Kobj::kNone) return false;
+        if (uuid == inner) inner_conn = conn;
         auto r = call_method(conn, 8, {}, nullptr, 0, 0, 2);
         std::string want;
         put32(want, 0); put32(want, 2);
@@ -3648,15 +3654,40 @@ int main() {
       expect("Duo touches only cover", cover_down && !inside[2], 1);
       fold_to(2, 0); fold_to(2, 1);
       expect("Duo cancels old contacts", outside[2] > cover_down, 1);
-      expect("Duo coalesces surface and orientation", receive(), 16 | 2 | 4);
+      expect("Duo replaces the pending scene when its rotation changes", receive(), 32 | 2 | 4);
       expect("Duo drains old poses", receive(), 0);
       down();
       expect("Duo touches new panel", inside[2] > 0, 1);
       close(fd);
       fd = iokit::open_duo_panel();
-      expect("Duo replays after scene restart", receive(), 16 | 2 | 4);
+      expect("Duo replays after scene restart", receive(), 32 | 2 | 4);
       fold_to(1, 3); fold_to(2, 1);
-      expect("Duo disambiguates rapid reopen", receive(), 48 | 2 | 4);
+      expect("Duo disambiguates rapid reopen", receive(), 64 | 2 | 4);
+      // Submit real SwapEnd requests on the synchronous bitmap path. A
+      // reply for the same display from an older fold must not open it.
+      gpu::available = false;
+      auto submit = [&](uint32_t id, uint32_t surface) {
+        uint32_t words[0xac / 4] = {};
+        words[0x98 / 4] = id;
+        words[0x9c / 4] = surface;
+        auto r = call_method(inner_conn, 5, {}, words, sizeof words, 0);
+        expect("Duo inner SwapEnd", r.ret, 0);
+      };
+      auto ready = [&](uint32_t token) {
+        expect("Duo acknowledges a scene", write(fd, &token, sizeof token), sizeof token);
+      };
+      ready(32 | 2);
+      submit(1, kSwapSurfBase);
+      expect("Duo ignores a stale inner scene", hostlink::fold_notifications, 0);
+      ready(64 | 2);
+      submit(2, kInvalidLayoutSurf);
+      expect("Duo rejects an invalid first frame", hostlink::fold_notifications, 0);
+      submit(3, kSwapSurfBase + 1);
+      expect("Duo releases the current inner scene", hostlink::fold_panel, 2);
+      submit(4, kSwapSurfBase + 2);
+      expect("Duo reports the first good frame only once", hostlink::fold_notifications, 1);
+      fold_to(2, 0);
+      expect("Duo rotation after presentation needs no new handoff", receive(), 64 | 2);
       close(fd);
       fflush(stdout);
       _exit(failures ? 1 : 0);

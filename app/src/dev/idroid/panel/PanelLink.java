@@ -198,9 +198,9 @@ final class PanelLink {
                 .putInt(STYLUS).putInt(phase).putInt(flags).putFloat(x).putFloat(y);
     }
 
-    synchronized void requestFoldImage(int request) {
+    synchronized void requestFoldImage(int request, int edge) {
         if (running && socket != null && foldSurface != 0)
-            packet(FOLD_IMAGE).putInt(request).putInt(0).putInt(0).putInt(0);
+            packet(FOLD_IMAGE).putInt(request).putInt(edge).putInt(0).putInt(0);
     }
 
     synchronized void setFoldDisplay(int surface, int quarterTurns) {

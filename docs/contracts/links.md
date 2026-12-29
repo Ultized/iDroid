@@ -48,9 +48,11 @@ headers are the normative text; this table is the index. All integers are little
   apply the new orientation to the first picture from that surface. Both screens
   can share a GPU buffer size, so dimensions alone cannot signal a handoff.
   A host may request one reduced image of the current scanout with `IDFS`
-  (nonzero request ID, three zero words). The reply is `IDFS`, width, height,
-  request ID, and tightly packed opaque RGBA8 pixels, at most 960 on each
-  edge. Both sizes are zero if unavailable. Only the requesting client gets
+  (nonzero request ID, maximum edge in pixels, two zero words). Zero or a
+  value above 960 selects the original 960-pixel limit. Older servers ignore
+  the requested edge. The reply is `IDFS`, width, height, request ID, and
+  tightly packed opaque RGBA8 pixels, at most 960 on each edge. Both sizes
+  are zero if unavailable. Only the requesting client gets
   the image, even if it opted out of regular frames. Requests may coalesce.
 - **L5. Time is `CLOCK_MONOTONIC` nanoseconds of the substrate.** A host on another clock
   asks for a clock sample (`IDTS` on the panel link) and converts. This matters across a

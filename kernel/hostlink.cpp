@@ -194,6 +194,7 @@ struct PanelClient {
   bool gone = false;  // its connection ended (under g_lock)
   bool sample_clock = false;  // a client on another clock asked for a time sample
   uint32_t fold_image = 0;  // latest one-shot request, under g_lock
+  uint32_t fold_edge = 0;   // optional size limit for that request
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
   bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
@@ -376,6 +377,7 @@ void* touch_main(void* arg) {
     } else if (magic == kFoldImageMagic) {
       pthread_mutex_lock(&g_lock);
       client->fold_image = w[0];
+      client->fold_edge = w[1];
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
@@ -472,17 +474,18 @@ void half_to_rgba(const uint8_t* s, uint8_t* d) {
   d[3] = 0xff;
 }
 
-// Only at the start of a fold. Sample the app's own scanout under the same
+// At boot or the start of a fold, sample the app's own scanout under the same
 // surface hold as an ordinary panel reader. Never wait on the input thread,
 // retain a full size CPU frame or switch off direct GPU presentation.
-bool send_fold_image(int fd, uint32_t request) {
+bool send_fold_image(int fd, uint32_t request, uint32_t edge) {
   uint32_t hdr[4] = {kFoldImageMagic, 0, 0, request};
   auto lock = g_scanout_lock.load();
   auto unlock = g_scanout_unlock.load();
   Picture p{};
   if (!lock || !unlock || !lock(&p)) return write_all(fd, hdr, sizeof hdr);
   const uint32_t dim = std::max(p.width, p.height);
-  const uint32_t step = dim ? (dim - 1) / 960 + 1 : 1;
+  const uint32_t limit = edge && edge < 960 ? edge : 960;
+  const uint32_t step = dim ? (dim - 1) / limit + 1 : 1;
   if (!p.pixels || p.width < step || p.height < step) {
     unlock();
     return write_all(fd, hdr, sizeof hdr);
@@ -759,6 +762,7 @@ void* serve_client(void* arg) {
       hdr[2] = sent_fold = g_fold_seq;
     } else if (client.fold_image) {
       hdr[0] = kFoldImageMagic;
+      hdr[1] = client.fold_edge;
       hdr[3] = client.fold_image;
       client.fold_image = 0;
     } else if (client.sample_clock) {
@@ -834,7 +838,7 @@ void* serve_client(void* arg) {
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
     if (hdr[0] == kFoldImageMagic) {
-      if (!send_fold_image(fd, hdr[3])) break;
+      if (!send_fold_image(fd, hdr[3], hdr[1])) break;
       continue;
     }
     if (hdr[0] && hdr[0] != kCursorImageMagic) {

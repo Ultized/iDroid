@@ -112,9 +112,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Runnable visionCheck = this::checkVisionScene;
     final boolean duo;
     private int foldSurface, lastSurface, readySurface;
+    private final BootWait.DuoHome duoHome = new BootWait.DuoHome();  // guarded by lock
     private DuoTransition transition;
     private volatile boolean waitingForPanel;
-    private final Runnable finishPanelChange = this::finishFold;
+    // Last resort if the scene or display link goes away. Leave enough time
+    // for the kernel's scene deadline and the Android surface to come back.
+    private static final int PANEL_RECOVERY_MS = 7000;
+    private long foldLayerFrames, foldLinkFrames;
+    private final Runnable finishPanelChange = () -> finishFold(true);
+    private final Runnable revealPanel = this::revealFold;
 
     android.view.View foldOverlay() {
         return transition = new DuoTransition(this, foldSurface);
@@ -129,23 +135,43 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void requestFoldImage(int request) {
         PanelLink target;
         synchronized (lock) { target = link; }
-        if (target != null) target.requestFoldImage(request);
+        if (target != null) target.requestFoldImage(request, 0);
     }
 
     @Override
     public void onFoldImage(PanelLink source, int request, int width, int height, ByteBuffer pixels) {
-        synchronized (lock) { if (link != source) return; }
+        synchronized (lock) {
+            if (link != source) return;
+            if (request < 0) {
+                duoHome.sample(request, width, height, pixels);
+                return;
+            }
+        }
         if (transition != null) transition.image(request, width, height, pixels);
     }
 
-    private void finishFold() {
+    private void finishFold(boolean timedOut) {
         if (!waitingForPanel) return;
         removeCallbacks(finishPanelChange);
+        removeCallbacks(revealPanel);
         waitingForPanel = false;
-        boolean timedOut = readySurface != foldSurface;
         readySurface = 0;
         syncRotation();
         if (transition != null) transition.ready(timedOut);
+    }
+
+    private void revealFold() {
+        if (!waitingForPanel || readySurface != foldSurface ||
+                (transition != null && !transition.confirmed(foldSurface))) return;
+        // IDFP and the display buffer arrive on independent connections.
+        // An old layer or a newly recreated, empty SurfaceView is insufficient.
+        boolean bitmap;
+        synchronized (lock) { bitmap = frame != null && linkFrames > foldLinkFrames; }
+        if (bitmap || (DisplayLink.frames() > foldLayerFrames && DisplayLink.onScreen(this))) {
+            finishFold(false);
+        } else {
+            postOnAnimation(revealPanel);
+        }
     }
 
     @Override
@@ -154,7 +180,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) { if (link != source) return; }
             if (surface != foldSurface || !waitingForPanel) return;
             readySurface = surface;
-            if (transition == null || transition.confirmed(surface)) finishFold();
+            removeCallbacks(revealPanel);
+            postOnAnimation(revealPanel);
         });
     }
     /** What the pen means here: an Apple Pencil on an iPad, a mouse on an iPhone or a Mac (PenState). */
@@ -559,6 +586,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (mac && this.link != link) cancelContacts(SystemClock.uptimeMillis() * 1000000L);
         int q;
         synchronized (lock) {
+            if (duo && this.link != link) duoHome.reset();
             this.link = link;
             q = quarterTurns;
         }
@@ -1029,15 +1057,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     if (!waitingForPanel) lastSurface = foldSurface;
                     readySurface = 0;
                     waitingForPanel = true;
+                    foldLayerFrames = DisplayLink.frames();
+                    synchronized (lock) { foldLinkFrames = linkFrames; }
+                    removeCallbacks(revealPanel);
                     removeCallbacks(finishPanelChange);
-                    postDelayed(finishPanelChange, 4000);
+                    postDelayed(finishPanelChange, PANEL_RECOVERY_MS);
                 }
+                synchronized (lock) { duoHome.reset(); }
                 foldSurface = surface;
             }
             if (waitingForPanel && readySurface == foldSurface && transition != null
                     && transition.confirmed(foldSurface)) {
-                removeCallbacks(finishPanelChange);
-                post(finishPanelChange);
+                removeCallbacks(revealPanel);
+                postOnAnimation(revealPanel);
             }
             if (transition != null) q = transition.rotation(q);
             q = Device.duoRotation(foldSurface, q);
@@ -1832,16 +1864,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /** Keeps the picture moving while an animation tells its story or fades, or may soon start. */
     private void keepMoving() {
-        boolean moving;
+        boolean moving, holding;
         synchronized (lock) {
             long now = SystemClock.uptimeMillis();
             boolean up = up(now);
             moving = (surfaceReady || externalHolder != null) && (splashStart == 0 ? !up && !bootShown
                     : splashFade != 0 || up || now - splashStart < (long) (BootAnimation.INTRO * 1000));
+            // The intro's last picture is static. Poll for the first live
+            // scene without drawing the same full-screen image at 120 Hz.
+            holding = duo && ready && splashStart != 0 && splashFade == 0
+                    && now - splashStart >= (long) (BootAnimation.INTRO * 1000);
         }
         if (moving && !ticking) {
             ticking = true;
-            Choreographer.getInstance().postFrameCallback(tick);
+            if (holding) Choreographer.getInstance().postFrameCallbackDelayed(tick, 64);
+            else Choreographer.getInstance().postFrameCallback(tick);
         }
     }
 
@@ -1880,6 +1917,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean homeShown(long now) {
         if (!ready) return true;  // up without a word (READY_AT_LATEST_MS): no telling
         long frames = DisplayLink.frames() + linkFrames;
+        if (duo && !bootShown) {
+            long elapsed = now - readyAt;
+            if (duoHome.ready(elapsed)) return true;
+            int request = duoHome.request(frames - framesAtReady, elapsed);
+            if (request != 0 && link != null) {
+                PanelLink target = link;
+                post(() -> target.requestFoldImage(request, BootWait.DuoHome.EDGE));
+            }
+            return false;
+        }
         if (frames != framesSeen) {
             framesSeen = frames;
             lastFrameAt = now;
@@ -2248,6 +2295,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (isReady && stats != null) stats.home(android.os.SystemClock.elapsedRealtime());
             if (isReady && !ready) {
                 readyAt = now;
+                if (duo) duoHome.reset();
                 framesAtReady = framesSeen = DisplayLink.frames() + linkFrames;
                 firstFrameAt = 0;
             } else if (isReady && ready && markerStamp != 0 && markerStamp != readyStamp) {
@@ -2296,6 +2344,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (connection == 0) {
             if (duo) {
                 removeCallbacks(finishPanelChange);
+                removeCallbacks(revealPanel);
                 waitingForPanel = false;
                 readySurface = 0;
                 if (transition != null) transition.reset();

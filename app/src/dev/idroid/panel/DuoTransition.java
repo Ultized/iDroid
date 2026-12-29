@@ -4,6 +4,8 @@ package dev.idroid.panel;
 
 import android.animation.ValueAnimator;
 import android.annotation.TargetApi;
+import android.app.Activity;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
@@ -31,6 +33,9 @@ final class DuoTransition extends View implements SensorEventListener {
     private final DuoFold fold;
     private final Paint paint = new Paint();
     private boolean listening, changing;
+    private DuoPresentation rear;
+    private View rearView;
+    private final Runnable releaseRear = this::endRear;
     private int serial, sourceRequest, sourceTurns, origin;
     private boolean reversing, shaderFailed;
     private Image source;
@@ -52,6 +57,8 @@ final class DuoTransition extends View implements SensorEventListener {
             if (!listening && sensors != null) {
                 Sensor hinge = sensors.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE);
                 if (hinge != null) listening = sensors.registerListener(this, hinge, SensorManager.SENSOR_DELAY_GAME);
+                if (listening && getContext() instanceof Activity)
+                    rear = DuoPresentation.listen((Activity) getContext(), this::createRear);
             }
         } else {
             stop();
@@ -67,6 +74,8 @@ final class DuoTransition extends View implements SensorEventListener {
         if (listening) sensors.unregisterListener(this);
         listening = false;
         reset();
+        if (rear != null) rear.close();
+        rear = null;
     }
 
     void reset() {
@@ -75,7 +84,42 @@ final class DuoTransition extends View implements SensorEventListener {
         clear();
     }
 
+    private void endRear() {
+        removeCallbacks(releaseRear);
+        rearView = null;
+        if (rear != null) rear.show(false);
+    }
+
+    private void syncRear() {
+        if (rear == null) return;
+        if (!fold.overlap() || !panel.canFold() || !isShown()) {
+            endRear();
+            return;
+        }
+        if (source == null) return;
+        // Only the handoff is public on the back, never a continued mirror
+        // of an application after the user has stopped moving the hinge.
+        removeCallbacks(releaseRear);
+        postDelayed(releaseRear, 1000);
+        rear.show(true);
+        if (rearView != null) rearView.invalidate();
+    }
+
+    private View createRear(Context context) {
+        if (source == null || !fold.overlap() || !isShown() || !panel.canFold()) return null;
+        final Image picture = source;
+        final int turns = sourceTurns, from = origin;
+        rearView = new View(context) {
+            @Override protected void onDraw(Canvas canvas) {
+                if (this != rearView || !canvas.isHardwareAccelerated()) return;
+                drawImage(canvas, picture, turns, from, 1, 1 - depth, 0, 1);
+            }
+        };
+        return rearView;
+    }
+
     private void clear() {
+        endRear();
         removeCallbacks(relax);
         paint.setShader(null);
         source = null;
@@ -97,6 +141,11 @@ final class DuoTransition extends View implements SensorEventListener {
     private final Runnable cancelPrediction = this::cancel;
     private void cancel() {
         if (!fold.predicting()) return;
+        long remaining = fold.remainingMillis(SystemClock.elapsedRealtimeNanos());
+        if (remaining > 0) {
+            postDelayed(cancelPrediction, remaining);
+            return;
+        }
         fold.reset();
         panel.syncRotation();
     }
@@ -104,9 +153,14 @@ final class DuoTransition extends View implements SensorEventListener {
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {}
 
     @Override public void onSensorChanged(SensorEvent event) {
-        if (!listening || !panel.canFold() || event.values.length == 0) return;
+        if (!listening || event.values.length == 0) return;
+        if (!panel.canFold()) {
+            if (!changing) fold.prime(event.values[0], event.timestamp);
+            return;
+        }
         int old = fold.target();
         if (!fold.angle(event.values[0], event.timestamp)) return;
+        syncRear();
         if (changing && fold.predicting()) {
             depth = Math.max(depth, fold.depth);
             invalidate();
@@ -124,13 +178,13 @@ final class DuoTransition extends View implements SensorEventListener {
         }
         if (old != fold.target()) {
             removeCallbacks(cancelPrediction);
-            if (fold.predicting()) postDelayed(cancelPrediction, 520);
+            if (fold.predicting()) postDelayed(cancelPrediction, DuoFold.STALL_MS);
             panel.syncRotation();
         }
     }
 
     private int request() {
-        if (++serial == 0) ++serial;
+        if (++serial <= 0) serial = 1;
         panel.requestFoldImage(serial);
         return serial;
     }
@@ -149,6 +203,7 @@ final class DuoTransition extends View implements SensorEventListener {
         if (physical != 0 && physical != fold.display()) {
             if (visible && current != physical && fold.display() != 0) prepare();
             fold.mode(physical);
+            if (physical == 1) endRear();
             if (changing) switched = SystemClock.uptimeMillis();
             removeCallbacks(cancelPrediction);
         }
@@ -194,6 +249,7 @@ final class DuoTransition extends View implements SensorEventListener {
         post(() -> {
             if (request != sourceRequest) return;
             source = image;
+            syncRear();
             invalidate();
         });
     }
@@ -257,6 +313,11 @@ final class DuoTransition extends View implements SensorEventListener {
             "}";
 
     private void drawImage(Canvas canvas, float lift, float reveal, float opacity) {
+        drawImage(canvas, source, sourceTurns, origin, fold.display(), lift, reveal, opacity);
+    }
+
+    private void drawImage(Canvas canvas, Image source, int sourceTurns, int origin, int surface,
+                           float lift, float reveal, float opacity) {
         if (source == null || opacity <= 0) return;
         try {
             source.bind();
@@ -266,14 +327,14 @@ final class DuoTransition extends View implements SensorEventListener {
             clear();
             return;
         }
-        float w = getWidth(), h = getHeight();
+        float w = canvas.getWidth(), h = canvas.getHeight();
         int[] geometry = origin == 1 ? Device.DUO_OUTER : Device.DUO_INNER;
         float aspect = (sourceTurns & 1) == 0 ? (float) geometry[0] / geometry[1]
                 : (float) geometry[1] / geometry[0];
-        boolean crossed = origin != fold.display();
+        boolean crossed = origin != surface;
         float sx = crossed ? DuoFold.widthOnPlane(w / h, aspect) : 1;
         float sy = crossed ? DuoFold.heightOnPlane(w / h, aspect) : 1;
-        boolean inner = fold.display() == 2;
+        boolean inner = surface == 2;
         RuntimeShader shader = source.shader;
         shader.setFloatUniform("size", w, h);
         shader.setFloatUniform("scale", sx, sy);

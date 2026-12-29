@@ -13,12 +13,14 @@ public final class DuoFoldTest {
     }
 
     public static void main(String[] args) {
+        firstGesture();
         DuoFold fold = new DuoFold(0);
         angle(fold, 180);
         expect(fold, 0, 0);
         fold.mode(1);
         if (fold.rotation(0) != 0) throw new AssertionError("initial portrait cover");
         angle(fold, 35); // resume half open
+        if (fold.overlap()) throw new AssertionError("cover is already primary");
         angle(fold, 50);
         expect(fold, 1, 1);
         angle(fold, 1);
@@ -41,7 +43,9 @@ public final class DuoFoldTest {
             throw new AssertionError("stalled arrival");
         if (fold.angle(179, nanos - 20)) throw new AssertionError("out of order sample");
         angle(fold, 178);
+        if (fold.overlap()) throw new AssertionError("open flat");
         angle(fold, 89);
+        if (!fold.overlap()) throw new AssertionError("no dual display interval");
         expect(fold, 2, 2);
         angle(fold, 30);
         expect(fold, 2, 1);
@@ -50,6 +54,7 @@ public final class DuoFoldTest {
         expect(fold, 2, 2);
         if (fold.rotation(1) != 1) throw new AssertionError("physical rotation wins");
         angle(fold, 20);
+        if (fold.overlap()) throw new AssertionError("release before closing");
         expect(fold, 2, 1);
         fold.reset(); // no mode change by the deadline
         angle(fold, 15);
@@ -76,5 +81,60 @@ public final class DuoFoldTest {
                 || Math.abs(DuoFold.widthOnPlane(cover, inner) - .5f) > .025f
                 || DuoFold.heightOnPlane(cover, inner) != 1)
             throw new AssertionError("fixed side alignment");
+
+        fold.mode(1);
+        angle(fold, 0);
+        // It can take more than a second to reach the host mode change.
+        for (int d : new int[]{7, 12, 16, 23, 28, 36, 45, 53, 61}) {
+            angle(fold, d);
+            expect(fold, 1, 2);
+            if (fold.remainingMillis(nanos) != DuoFold.STALL_MS)
+                throw new AssertionError("expired in motion");
+        }
+        angle(fold, 60);
+        angle(fold, 61);
+        if (fold.remainingMillis(nanos + 130_000_000L) != 0)
+            throw new AssertionError("noise kept an unconfirmed switch alive");
+        angle(fold, 49);
+        expect(fold, 1, 1);
+        if (fold.remainingMillis(nanos) != 0) throw new AssertionError("timer after reversal");
+        fold.mode(2);
+        angle(fold, 179);
+        for (int d : new int[]{35, 30, 20, 16, 13, 4}) {
+            angle(fold, d);
+            expect(fold, 2, 1);
+            if (fold.remainingMillis(nanos) == 0) throw new AssertionError("slow close");
+        }
+        fold.mode(1);
+        if (fold.remainingMillis(nanos) != 0) throw new AssertionError("timer after confirmation");
+    }
+
+    private static void firstGesture() {
+        DuoFold fold = new DuoFold(1);
+        // The sensor sent its only closed sample while the guest was booting.
+        fold.prime(0, ++nanos);
+        fold.prime(Float.NaN, ++nanos);
+        fold.prime(40, nanos - 2);
+        expect(fold, 1, 1);
+        angle(fold, 12);
+        expect(fold, 1, 2);
+        // Both endpoint events precede their corresponding mode callbacks.
+        angle(fold, 180);
+        fold.mode(2);
+        angle(fold, 34);
+        expect(fold, 2, 1);
+        angle(fold, 0);
+        fold.mode(1);
+        angle(fold, 10);
+        expect(fold, 1, 2);
+
+        fold = new DuoFold(2);
+        fold.prime(180, ++nanos);
+        fold.prime(95, ++nanos); // stopped halfway before the first frame
+        angle(fold, 37);
+        expect(fold, 2, 2);
+        fold.prime(179, ++nanos);
+        angle(fold, 38);
+        expect(fold, 2, 1);
     }
 }
