@@ -14,10 +14,10 @@ Signed-off-by: Zhaolong Wang <39212518+Ultized@users.noreply.github.com>
  2 files changed, 74 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 6c94cf862241a758253e641b89d22926c898659e..ce370888b0974329a76b63387efff999f86ab746 100644
+index 65e5492dfdef1f2e13a262f9ed341a1e14622c37..01344aa9239b16b8200bce0800d0a10ec0bf5f94 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -723,6 +723,8 @@ pub(crate) struct Core {
+@@ -480,6 +480,8 @@ pub(crate) struct Core {
      pub(crate) constexprs: Mutex<HashMap<(u32, [u64; 2]), Constexpr>>,
      /// [`Device::minimum_linear_texture_alignment`]'s answers, one per pixel format asked.
      pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
@@ -26,7 +26,7 @@ index 6c94cf862241a758253e641b89d22926c898659e..ce370888b0974329a76b63387efff999
      /// What a texture's plan asks the device, kept for its life (`crate::facts`).
      pub(crate) facts: crate::facts::Facts,
      /// The raw Vulkan format features, before test overrides.
-@@ -1729,6 +1731,7 @@ impl Device {
+@@ -1316,6 +1318,7 @@ impl Device {
              samplers: Mutex::new(SamplerTable::new(sampler_cap)),
              constexprs: Mutex::new(HashMap::new()),
              linear_alignments: Mutex::new(HashMap::new()),
@@ -35,10 +35,10 @@ index 6c94cf862241a758253e641b89d22926c898659e..ce370888b0974329a76b63387efff999
              format_features_cache: Mutex::new(HashMap::new()),
              texels,
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 25d4bcc08586032ead939a048fc297e11c403763..1f90a163474ef6d2ce28f8f6d4729fe585df6b3a 100644
+index 1ac63e45b26aec35f992127f8c78099d87e44bf0..7a6b7079a110cb2f02327ab685b67b4cf00c5d4a 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -145,6 +145,31 @@ pub struct TextureDescriptor {
+@@ -155,6 +155,31 @@ pub struct TextureDescriptor {
      pub swizzle: TextureSwizzleChannels,
  }
  
@@ -70,7 +70,7 @@ index 25d4bcc08586032ead939a048fc297e11c403763..1f90a163474ef6d2ce28f8f6d4729fe5
  impl TextureDescriptor {
      /// `textureDescriptorWithPixelFormat:width:height:mipmapped:NO` of `texture_type`: depth,
      /// levels, samples and array length 1, usage `ShaderRead`, storage Shared, and each channel
-@@ -2331,6 +2356,24 @@ impl Device {
+@@ -3005,6 +3030,24 @@ impl Device {
      fn heap_image_requirements(
          &self,
          descriptor: &TextureDescriptor,
@@ -95,7 +95,7 @@ index 25d4bcc08586032ead939a048fc297e11c403763..1f90a163474ef6d2ce28f8f6d4729fe5
      ) -> Result<(vk::MemoryRequirements, bool), Error> {
          let (shape, plan, _) = self.prepare(descriptor)?;
          plane_read(descriptor, &plan)?;
-@@ -13488,6 +13531,34 @@ mod sampled_view_tests;
+@@ -15721,6 +15764,34 @@ mod sampled_view_tests;
  #[path = "tests/memoryless_transient.rs"]
  mod memoryless_transient_tests;
  
