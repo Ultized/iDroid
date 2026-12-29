@@ -4,6 +4,7 @@
 // the initial stack dyld expects (KernelArgs).
 #pragma once
 #include <cstdint>
+#include "identity.h"
 
 namespace idroid::loader {
 
@@ -17,7 +18,11 @@ struct SharedCache {
   uint64_t dynamic_offset = 0, dynamic_size = 0;
   // Mach-O CPU subtypes of the system images, independent of --device-model.
   bool arm64e_x1 = false;
-  int32_t cpu_subtype() const { return arm64e_x1 ? 12 : 2; }
+  int32_t cpu_subtype() const {
+    // Older roots may lack cpu_subtype. Once mapped, the cache is authoritative.
+    if (arm64e_x1) return 12;
+    return size ? 2 : static_cast<int32_t>(identity::get().cpu_subtype);
+  }
 };
 extern SharedCache g_cache;
 extern uint32_t g_platform;  // LC_BUILD_VERSION platform: 1 macOS, 2 iOS
@@ -62,6 +67,7 @@ struct Image {
   uint64_t all_image_info_size = 0;
   uint64_t dev = 0, ino = 0;
   uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+  uint8_t uuid[16] = {};
   uint8_t cdhash[20] = {};
   bool has_cdhash = false;
 };

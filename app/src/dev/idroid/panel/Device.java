@@ -11,8 +11,8 @@ import java.nio.file.Files;
 
 /**
  * Each device has its own firmware. tools/fwprep/install.go lists the downloadable ones.
- * The iPhone uses files/ itself. Apple Watch, iPad, Mac, Apple TV and HomeView use
- * files/watch/, files/pad/, files/mac-26C62/, files/tv/ and files/homeview/. The welcome screen or
+ * The iPhone uses files/ itself. iPhone Duo, Apple Watch, iPad, Mac, Apple TV, HomeView and Vision Pro use
+ * files/duo/, files/watch/, files/pad/, files/mac-26C62/, files/tv/, files/homeview/ and files/vision/. The welcome screen or
  * Settings selects one device at a time and records its model in files/device, absent for the
  * phone.
  */
@@ -49,6 +49,18 @@ enum Device {
             new long[] {74565L, 2483027968L, 10066329600L},
             new long[] {16_460_000_000L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             60_000_000_000L, 1878f / 2670f, 1878),
+    /** Vision Pro (N301AP). The single guest display is a 2x landscape viewport. */
+    VISION("RealityDevice14,1", "Apple Vision Pro", "Apple Vision Pro", "visionOS", "27.2.1", "24N124", "vision",
+            "https://updates.cdn-apple.com/2026FallFCS/6dde6100-c105-462d-81cc-99bdbd84de8b/"
+                    + "Apple_Vision_Pro_27.2.1_24N124_Restore.ipsw",
+            13021336589L,
+            new String[] {"Firmware/all_flash/DeviceTree.n301ap.im4p", "141-17569-169.dmg.aea"},
+            // ZIP sizes. fwprep checks the inflated tree (47079 bytes).
+            new long[] {47094L, 12348030976L},
+            // fwprep's System byte count on the N301AP customer image. Space
+            // also covers the download, filesystem overhead and first boot.
+            new long[] {20_858_159_603L, 0L, 10_000_000L, 10_000_000L, 300_000_000L},
+            45_000_000_000L, 16f / 9f, 1920),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
     WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
@@ -173,6 +185,11 @@ enum Device {
         return this == PHONE || this == DUO || this == PAD;
     }
 
+    /** Whether the device is an iPhone: the phone's own controls (quick actions, picture in picture). */
+    boolean iphone() {
+        return this == PHONE;
+    }
+
     /** Whether the device runs tvOS, as an Apple TV and a HomeView do. */
     boolean tvos() {
         return this == TV || this == HOMEVIEW;
@@ -218,7 +235,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, DUO, PAD, MAC, WATCH, TV, HOMEVIEW};
+        return new Device[] {PHONE, DUO, PAD, MAC, WATCH, TV, HOMEVIEW, VISION};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */
@@ -320,13 +337,26 @@ enum Device {
                 .getDisplay(android.view.Display.DEFAULT_DISPLAY);
         android.view.DisplayCutout cutout = d == null ? null : d.getCutout();
         if (cutout == null) return null;
-        android.graphics.RectF hole = new android.graphics.RectF();
-        // The rectangles go up to the edge; only the path has the hole's own outline.
-        android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
-        if (outline != null) outline.computeBounds(hole, true);
-        else if (cutout.getBoundingRects().size() == 1) hole.set(cutout.getBoundingRects().get(0));
+        java.util.List<android.graphics.Rect> rects = cutout.getBoundingRects();
+        if (rects.size() != 1) return null;
         android.graphics.Point real = new android.graphics.Point();
         d.getRealSize(real);
+        if (real.x <= 0 || real.y <= 0) return null;
+        android.graphics.RectF hole = new android.graphics.RectF();
+        // The rectangles go up to the edge; only the path has the hole's own outline.
+        // Rasterize through Region so standalone leading move-to anchors (e.g. "M 0,0 M ..."
+        // in OEM cutoutSpec strings) do not pull hole.top down to 0 in Path.computeBounds().
+        android.graphics.Path outline = android.os.Build.VERSION.SDK_INT >= 31 ? cutout.getCutoutPath() : null;
+        if (outline != null) {
+            android.graphics.Region region = new android.graphics.Region();
+            if (region.setPath(outline, new android.graphics.Region(0, 0, real.x, real.y))) {
+                hole.set(region.getBounds());
+            } else {
+                hole.set(rects.get(0));
+            }
+        } else {
+            hole.set(rects.get(0));
+        }
         // Without a --phone-display option iOS has the iPhone 14's screen.
         int width = display == null ? 1170 : display.width, height = display == null ? 2532 : display.height;
         // Pixel-perfect, a smaller picture has a margin all around it.

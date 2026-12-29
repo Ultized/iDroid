@@ -15,7 +15,7 @@ Signed-off-by: Zhaolong Wang <39212518+Ultized@users.noreply.github.com>
  3 files changed, 111 insertions(+), 106 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 87bda7da2f0eed9528a864a737990e26849c8345..c75beab4c33bb38023840219827b0bdad11ec01a 100644
+index ffeedea8bfac68b96f3386a9e695e18fa7919930..2064016adf27592a05e57c905884e92e31df3bdb 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -3071,17 +3071,13 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
@@ -153,7 +153,7 @@ index 805ac49319a055a0e363c5e8f9aacbc163080308..a11ecdc9798b60ce1d6dae37f2ee486b
              assert_eq!(texture.gpu_resource_id().index, 0, "{name}: no index");
  
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index bee930ee11b4e94eeede600127158392f7a6f355..932b3a8baadfab58f7d10021e272f6a19e62c070 100644
+index e71a3bed8b0863fd3b42f724105818f3ba3ebcfa..25d4bcc08586032ead939a048fc297e11c403763 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2299,11 +2299,9 @@ impl Device {
@@ -276,7 +276,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..932b3a8baadfab58f7d10021e272f6a1
                  heap_place(heap, offset, fit, block.memory.base(), block.memory.len)?;
                  return Ok(Source::HeapOwn(block, heap));
              }
-@@ -7284,7 +7273,7 @@ enum Source<'a> {
+@@ -7330,7 +7319,7 @@ enum Source<'a> {
      Plain,
      /// A block, a heap's range of it, and the texture's offset in the heap.
      Heap(Arc<Block>, HeapRange, u64),
@@ -285,7 +285,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..932b3a8baadfab58f7d10021e272f6a1
      /// the image cannot share it, and a `Memoryless` descriptor's in any heap
      /// ([`Device::new_heap_texture`]).
      HeapOwn(Arc<Block>, HeapRange),
-@@ -7390,22 +7379,21 @@ fn image_info<'a, 'b: 'a>(
+@@ -7436,22 +7425,21 @@ fn image_info<'a, 'b: 'a>(
      }
  }
  
@@ -312,7 +312,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..932b3a8baadfab58f7d10021e272f6a1
          return Err(Error::Unsupported(Gap::HeapTexture {
              pixel_format: d.pixel_format,
          }));
-@@ -7417,6 +7405,51 @@ fn heap_fit(
+@@ -7463,6 +7451,51 @@ fn heap_fit(
      })
  }
  
@@ -364,7 +364,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..932b3a8baadfab58f7d10021e272f6a1
  /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
  /// requires an allocation of its own for it.
  fn image_requirements(
-@@ -7426,7 +7459,10 @@ fn image_requirements(
+@@ -7472,7 +7505,10 @@ fn image_requirements(
      plan: &Plan,
  ) -> (vk::MemoryRequirements, bool) {
      let mut list = plan.format_list();
@@ -375,7 +375,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..932b3a8baadfab58f7d10021e272f6a1
      let mut dedicated = vk::MemoryDedicatedRequirements::default();
      let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
      let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
-@@ -7503,40 +7539,8 @@ impl Made {
+@@ -7549,40 +7585,8 @@ impl Made {
          let mut compression =
              vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
          let mut info = image_info(d, shape, plan, &mut list);
@@ -418,7 +418,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..932b3a8baadfab58f7d10021e272f6a1
          }
          let mut external = vk::ExternalMemoryImageCreateInfo::default();
          let planes = explicit_planes(bind);
-@@ -7637,7 +7641,8 @@ impl Made {
+@@ -7683,7 +7687,8 @@ impl Made {
          } = bind
          {
              let dedicated = dedicated.requires_dedicated_allocation != vk::FALSE;

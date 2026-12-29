@@ -16,6 +16,8 @@
 #include <string_view>
 
 static bool g_is_phone = true;
+static bool g_dual_panel = false;
+static bool g_status_bar = false;
 static char g_dylib_host[idroid::path::kMax];
 
 namespace idroid {
@@ -40,9 +42,13 @@ void logf(const char* fmt, ...) {
 namespace identity {
 bool phone() { return g_is_phone; }
 }  // namespace identity
+namespace iokit {
+bool dual_panel() { return g_dual_panel; }
+}  // namespace iokit
 namespace path {
 int resolve(const char* gpath, bool, char* host_out, char*, const char*, bool) {
-  if (strcmp(gpath, "/usr/libexec/idroid-airdrop.dylib") == 0) {
+  if (strcmp(gpath, "/usr/libexec/idroid-airdrop.dylib") == 0 ||
+      (g_status_bar && strcmp(gpath, "/usr/libexec/idroid-status-bar.dylib") == 0)) {
     snprintf(host_out, kMax, "%s", g_dylib_host);
     return 0;
   }
@@ -128,6 +134,20 @@ int main() {
     n = idroid::proc::guest_env(other, env);
     check(other, count_prefix(env, n, "DYLD_INSERT_LIBRARIES=") == 0);
   }
+
+  // On Duo, SpringBoard needs both the new status bar and the panel hook.
+  const char* sb = "/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+  g_dual_panel = true;
+  n = idroid::proc::guest_env(sb, env);
+  check("Duo panel without status bar", has_env(env, n, "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-duo.dylib"));
+  g_status_bar = true;
+  n = idroid::proc::guest_env(sb, env);
+  check("Duo panel alongside status bar",
+        count_prefix(env, n, "DYLD_INSERT_LIBRARIES=") == 1 &&
+        has_env(env, n, "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib:/usr/libexec/idroid-duo.dylib"));
+  g_dual_panel = false;
+  n = idroid::proc::guest_env(sb, env);
+  check("single panel status bar", has_env(env, n, "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-status-bar.dylib"));
 
   // Existing DYLD_INSERT_LIBRARIES in g_guest_env is preserved untouched.
   idroid::proc::g_guest_env[0] = kCustom;
